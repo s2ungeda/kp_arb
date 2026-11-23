@@ -54,9 +54,12 @@ from .hl_block_fees import (
 EXPLORER_URL = "https://rpc.hyperliquid.xyz/explorer"
 INFO_URL = "https://api.hyperliquid.xyz/info"
 OUR_COINS = ("xyz:SMSN", "xyz:SKHX", "xyz:HYUNDAI")
-# 기준점(높이, blockTime ms) — 2026-11-04 08:00:01.216 KST 블록(실측). 평균 간격 70.7ms로 첫 추정.
-REF_HEIGHT, REF_TIME_MS = 1208130639, 1793746801216
-MS_PER_BLOCK = 70.7
+# 기준점(높이, blockTime ms) — 2026-11-17 08:00:00.012 KST 블록(실측). 평균 간격은 11-04~11-17
+# 실측 71.14ms. 옛 값(11-04 기준·70.7ms)은 19일 뒤 첫 추정이 약 3시간 앞질러, 3시간 안쪽의 최근
+# 시각을 물으면 아직 없는 블록을 찍었다(2026-11-23 운영 "invalid block height").
+REF_HEIGHT, REF_TIME_MS = 1223918353, 1794870000012
+MS_PER_BLOCK = 71.14
+FUTURE_MS = 2**62  # 아직 없는 블록의 시각으로 치는 값(= 목표보다 뒤) — 탐색이 아래로 내려온다
 # 탐색 기준점은 찾을 때마다 갱신(여러 날 조사에서 다음 날 추정이 가까워져 탐색 호출이 준다 — 탐색기
 # 일일 한도 때문에 호출 수가 곧 조사 가능한 날 수, 2026-11-18)
 _ref: list[float] = [REF_HEIGHT, REF_TIME_MS, MS_PER_BLOCK]
@@ -70,6 +73,13 @@ class ExplorerError(RuntimeError):
 def quota_exceeded(message: str) -> bool:
     """탐색기 오류 문구가 일일 한도인지(순수)."""
     return "archived blocks" in message.lower()
+
+
+def beyond_tip(message: str) -> bool:
+    """탐색기 오류 문구가 "아직 없는 블록 높이"인지(순수) — 추정이 체인 끝을 앞지른 경우."""
+    return "invalid block height" in message.lower()
+
+
 REQUEST_GAP_S = 0.25   # 조회 사이 쉼 — 공개 탐색기 한도(429) 예방
 RETRY_WAITS_S = (3, 6, 12, 24, 48)  # 429(Too Many Requests)면 이만큼 쉬고 다시
 
@@ -184,13 +194,25 @@ def run(start: datetime, seconds: float, me: str | None, out: TextIO,
     def get_time(h: int) -> int:
         nonlocal calls
         calls += 1
-        t = int(block_details(h)["blockTime"])
+        try:
+            t = int(block_details(h)["blockTime"])
+        except ExplorerError as exc:
+            if not beyond_tip(str(exc)):
+                raise
+            # 추정이 체인 끝을 앞지름 — 실패가 아니라 "목표보다 뒤"로 보고 아래로 좁힌다
+            print(f"  탐색 {calls}회: 블록 {h} = 아직 없음(더 앞에서 찾음)", flush=True)
+            return FUTURE_MS
         print(f"  탐색 {calls}회: 블록 {h} = {kst(t)}", flush=True)
         return t
 
     h = find_block_at(t0, get_time, int(_ref[0]), int(_ref[1]), _ref[2])
     say(f"첫 블록 {h} (탐색 {calls}회)")
-    first = block_details(h)
+    try:
+        first = block_details(h)
+    except ExplorerError as exc:
+        if beyond_tip(str(exc)):  # 찾은 자리조차 없는 블록 = 대상 시각이 아직 안 지남
+            raise ExplorerError("대상 시각의 블록이 아직 없습니다(지난 시각인지 확인)") from exc
+        raise
     t_first = int(first["blockTime"])
     if h != REF_HEIGHT:  # 평균 간격을 실측으로 고쳐 다음 탐색 추정을 가깝게
         _ref[2] = (t_first - REF_TIME_MS) / (h - REF_HEIGHT)

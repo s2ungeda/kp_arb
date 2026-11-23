@@ -1,6 +1,8 @@
 """HL 블록 우선순위 수수료 분포 — 순수 로직(kp_arb/hl_block_fees.py)."""
 from __future__ import annotations
 
+from typing import Any
+
 from kp_arb.hl_block_fees import (
     asset_id,
     bp_of,
@@ -93,6 +95,43 @@ def test_find_block_at_brackets_then_bisects() -> None:
     h = find_block_at(target, get_time, ref_height=900_000, ref_time_ms=900_000 * 70,
                       ms_per_block=80.0)
     assert h == 1_000_001
+
+
+def test_find_block_at_guess_beyond_chain_tip() -> None:
+    # 첫 추정이 아직 없는 블록(체인 끝 너머)이어도 "목표보다 뒤"로 쳐서 아래로 좁혀 찾는다
+    # (2026-11-23 운영: 최근 시각 조회가 "invalid block height"로 실패)
+    tip = 1_000_500
+
+    def get_time(h: int) -> int:
+        return h * 70 if h <= tip else 2**62
+
+    target = 1_000_000 * 70 + 5
+    h = find_block_at(target, get_time, ref_height=900_000, ref_time_ms=900_000 * 70,
+                      ms_per_block=60.0)  # 추정 1,016,667 = 끝(1,000,500) 너머
+    assert h == 1_000_001
+
+
+def test_run_survives_guess_beyond_tip(monkeypatch: Any) -> None:
+    # run()이 탐색기의 "invalid block height"를 실패로 끝내지 않고 첫 블록을 찾는다(목 탐색기)
+    import io
+    from datetime import datetime
+
+    from kp_arb import hl_block_fees_tool as tool
+
+    tip = 1_000_050
+
+    def fake_details(h: int) -> dict[str, Any]:
+        if h > tip:
+            raise tool.ExplorerError(f"탐색기 오류: invalid block height: {h}")
+        return {"blockTime": base + h * 70, "txs": []}
+
+    base = 1_790_000_000_000  # 2026년쯤(윈도우는 1970년 근처 시각을 못 다룬다)
+    monkeypatch.setattr(tool, "block_details", fake_details)
+    monkeypatch.setattr(tool, "asset_names", lambda: {})
+    monkeypatch.setattr(tool, "_ref", [900_000, base + 900_000 * 70, 60.0])
+    start = datetime.fromtimestamp((base + 1_000_000 * 70) / 1000)
+    row = tool.run(start, 0.2, None, io.StringIO())
+    assert row.error is None and row.blocks >= 1
 
 
 def test_asset_filter_and_paid_asset_tally() -> None:
@@ -252,6 +291,8 @@ def test_explorer_error_response_is_reported_not_keyerror(monkeypatch) -> None: 
         tool.block_details(1)
     assert tool.quota_exceeded("탐색기 오류: More than 100 archived blocks queried in one day")
     assert not tool.quota_exceeded("탐색기 오류: unknown block")
+    assert tool.beyond_tip("탐색기 오류: invalid block height: 1231402135")
+    assert not tool.beyond_tip("탐색기 오류: More than 100 archived blocks queried in one day")
     monkeypatch.setattr(tool, "rpc", lambda payload: {"blockDetails": {"blockTime": 5, "txs": []}})
     assert tool.block_details(1)["blockTime"] == 5
 
