@@ -288,6 +288,8 @@ class FillSummary:
     crossed: bool      # True = 테이커로 가져감
     fee: float
     fee_token: str
+    lo_px: float = 0.0  # 조각 중 최저·최고 체결가(블록 안 체결 가격 변화, priority-fee §9)
+    hi_px: float = 0.0
 
 
 def summarize_fills(fills: list[dict[str, Any]]) -> dict[str, FillSummary]:
@@ -309,8 +311,145 @@ def summarize_fills(fills: list[dict[str, Any]]) -> dict[str, FillSummary]:
             side=str(fs[0].get("side", "")), qty=qty, avg_px=avg, pieces=len(fs),
             first_ms=min(times), last_ms=max(times), crossed=bool(fs[0].get("crossed", False)),
             fee=sum(float(f.get("fee", 0) or 0) for f in fs),
-            fee_token=str(fs[0].get("feeToken", "")))
+            fee_token=str(fs[0].get("feeToken", "")),
+            lo_px=min(float(f.get("px", 0)) for f in fs),
+            hi_px=max(float(f.get("px", 0)) for f in fs))
     return out
+
+
+TAKER_TIFS = ("Ioc", "Gtc", "FrontendMarket")  # 즉시 체결될 수 있는 주문(ALO는 체결을 안 일으킴)
+
+
+@dataclass
+class TakerOrder:
+    """블록 안의 즉시 체결 가능 주문 하나(같은 종목) — 블록 안 체결 가격 변화(§9)의 한 줄."""
+
+    index: int          # 블록 안 위치
+    user: str           # 주소(소문자)
+    txh: str            # tx 해시 — 체결(userFillsByTime의 hash)과 잇는 열쇠
+    asset: int
+    buy: bool
+    tif: str
+    p: int | None       # 우선수수료 p
+    sz: float
+    px: float           # 지정가
+
+
+def taker_orders(txs: list[dict[str, Any]], assets: set[int]) -> list[TakerOrder]:
+    """블록 tx 목록 → assets 종목의 IOC·GTC·FrontendMarket 주문들(블록 안 순서, 순수)."""
+    out: list[TakerOrder] = []
+    for i, tx in enumerate(txs):
+        action = tx.get("action") or {}
+        if action.get("type") != "order":
+            continue
+        p = priority_of(action)
+        for o in action.get("orders") or []:
+            a = o.get("a")
+            tif = tif_of(o)
+            if not isinstance(a, int) or a not in assets or tif not in TAKER_TIFS:
+                continue
+            try:
+                sz, px = float(o.get("s") or 0), float(o.get("p") or 0)
+            except (TypeError, ValueError):
+                continue
+            out.append(TakerOrder(i, str(tx.get("user", "")).lower(), str(tx.get("hash", "")),
+                                  a, bool(o.get("b")), tif, p, sz, px))
+    return out
+
+
+def tx_fills(fills: list[dict[str, Any]], coin: str) -> dict[str, FillSummary]:
+    """한 주소의 체결 조각들 → 그 종목만 tx 해시별 요약(순수)."""
+    return summarize_fills([f for f in fills if f.get("coin") == coin])
+
+
+# 체결 가격 변화 한 줄의 재료 — (주문, 체결 요약|None, 내 주문인가, 조회 실패인가)
+PathRow = tuple[TakerOrder, FillSummary | None, bool, bool]
+
+
+def _rng(lo: float, hi: float) -> str:
+    return f"{lo:g}" if lo == hi else f"{lo:g}~{hi:g}"
+
+
+def _px_range(fs: FillSummary) -> str:
+    return _rng(fs.lo_px, fs.hi_px)
+
+
+def format_path_row(row: PathRow) -> str:
+    """블록 안 체결 순서 한 줄 — 위치·주소(나)·방향·수량·지정가·종류·수수료 → 체결 결과."""
+    o, fs, mine, failed = row
+    who = "나" if mine else f"{o.user[:10]}…"
+    fee = f" {bp_of(o.p):g}bp" if o.p is not None and o.p >= 100 else ""
+    if failed:
+        result = "체결 조회 실패"
+    elif fs is None:
+        result = "체결 없음"
+    else:
+        part = " — 일부" if fs.qty < o.sz - 1e-9 else ""
+        result = (f"체결 {fs.qty:g} @ {_px_range(fs)} (평균 {fs.avg_px:,.3f}, {fs.pieces}조각"
+                  f"{part})")
+    return (f"{o.index:5d} {_pad(who, 11)} {'매수' if o.buy else '매도'} {o.sz:g} 지정 {o.px:g} "
+            f"{o.tif}{fee} → {result}")
+
+
+def path_heights(my_heights: list[int], have: set[int], around: int) -> list[int]:
+    """체결 순서를 보여 줄 블록 높이들(순수) — 내 주문 블록과 그 앞뒤 around개, 받아 둔 블록만.
+    오름차순, 겹치면 한 번."""
+    want = {h + d for h in my_heights for d in range(-around, around + 1)}
+    return sorted(want & have)
+
+
+def format_path_flow(sections: list[tuple[str, list[PathRow]]]) -> list[str]:
+    """블록별 체결가 흐름 — 방향마다 한 줄, "시각 가격범위(수량) → 시각 …" 블록 순서(순수).
+    그 방향 체결이 어느 블록에도 없으면 그 줄은 없다. 조회 실패가 섞인 블록은 '?'를 붙인다."""
+    lines: list[str] = []
+    for buy in (True, False):
+        parts: list[str] = []
+        any_fill = False
+        for label, rows in sections:
+            side_rows = [r for r in rows if r[0].buy == buy]
+            hit = [r[1] for r in side_rows if r[1] is not None]
+            unsure = "?" if any(r[3] for r in side_rows) else ""
+            if hit:
+                any_fill = True
+                qty = sum(f.qty for f in hit)
+                lo, hi = min(f.lo_px for f in hit), max(f.hi_px for f in hit)
+                parts.append(f"{label} {_rng(lo, hi)}({qty:g}){unsure}")
+            else:
+                parts.append(f"{label} 체결 없음{unsure}")
+        if any_fill:
+            lines.append(f"{'매수' if buy else '매도'} 체결: " + " → ".join(parts))
+    return lines or ["체결 없음"]
+
+
+def format_path_summary(rows: list[PathRow]) -> list[str]:
+    """내 방향 요약 — 내 첫 주문보다 앞에 선 같은 방향 주문 중 몇 건이 얼마에 체결됐나, 내 체결은
+    얼마였나. 내 주문이 양방향이면 방향마다 한 줄. 내 주문이 없으면 빈 목록."""
+    lines: list[str] = []
+    for buy in (True, False):
+        my = [r for r in rows if r[2] and r[0].buy == buy]
+        if not my:
+            continue
+        first = min(r[0].index for r in my)
+        ahead = [r for r in rows if not r[2] and r[0].buy == buy and r[0].index < first]
+        hit = [r[1] for r in ahead if r[1] is not None]
+        unknown = sum(1 for r in ahead if r[3])
+        side = "매수" if buy else "매도"
+        if hit:
+            qty = sum(f.qty for f in hit)
+            lo, hi = min(f.lo_px for f in hit), max(f.hi_px for f in hit)
+            got = f"그중 체결 {len(hit)}건(수량 합 {qty:g}, 가격 {_rng(lo, hi)})"
+        else:
+            got = "체결된 것 없음"
+        if unknown:
+            got += f", 조회 실패 {unknown}건"
+        mine_f = [r[1] for r in my if r[1] is not None]
+        if mine_f:
+            mlo, mhi = min(f.lo_px for f in mine_f), max(f.hi_px for f in mine_f)
+            me_txt = f"내 체결 {_rng(mlo, mhi)}"
+        else:
+            me_txt = "내 체결 없음"
+        lines.append(f"{side}: 내 앞 같은 방향 주문 {len(ahead)}건 — {got} / {me_txt}")
+    return lines
 
 
 def format_fill(fs: FillSummary) -> str:
@@ -321,6 +460,91 @@ def format_fill(fs: FillSummary) -> str:
     return (f"체결 {side} {fs.qty:g} @평균 {fs.avg_px:,.3f} ({fs.pieces}조각, {when}, "
             f"{'테이커' if fs.crossed else '메이커'}) 수수료 {fs.fee:,.4f} {fs.fee_token} "
             f"#{fs.oid}")
+
+
+STALE_BOOK_MS = 3_000  # 블록보다 이만큼 넘게 앞선 호가는 "낡음" 표시(체결가 비교는 참고만) — 표시용
+
+
+@dataclass
+class SendBook:
+    """발주 직전 코어가 들고 있던 HL bbo(1호가) — hl_order 로그의 ``발주호가`` 줄 하나
+    (DESIGN-hl-priority-fee §8). bbo_ms는 거래소 시각(ms), logged_ms는 그 줄을 찍은 PC 시각(ms).
+    모르면 None."""
+
+    cloid: str
+    side: str                              # "buy" | "sell"
+    bbo_bid: float | None = None
+    bbo_ask: float | None = None
+    bbo_ms: int | None = None
+    name: str = ""                         # 종목(로그 표기 그대로)
+    qty: float | None = None               # 주문 수량(HL 계약)
+    logged_ms: int | None = None
+
+
+def _opt_float(text: str) -> float | None:
+    try:
+        v = float(text)
+    except ValueError:
+        return None
+    return v if v == v and abs(v) != float("inf") else None  # nan·inf는 값 없음으로
+
+
+def _line_ms(line: str) -> int | None:
+    """로그 줄 머리의 시각("YYYY-MM-DD HH:MM:SS,mmm", 이 PC 시간대) → epoch ms."""
+    try:
+        return int(datetime.strptime(line[:23], "%Y-%m-%d %H:%M:%S,%f").timestamp() * 1000)
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
+def parse_send_book(line: str) -> SendBook | None:
+    """로그 한 줄 → SendBook(순수). ``발주호가`` 줄이 아니거나 호가 없음·cloid 없음·모양이 다르면
+    None. order_log.send_book_text가 쓴 형식의 짝."""
+    _head, sep, body = line.partition("발주호가 cloid=")
+    if not sep:
+        return None
+    parts = [p.strip() for p in body.split(" | ")]
+    head = parts[0].split()
+    if len(parts) != 3 or len(head) < 4 or head[0] == "-" or head[2] not in ("buy", "sell"):
+        return None
+    if not (parts[1].startswith("bbo ") and parts[2].startswith("bbo시각 ")):
+        return None
+    bbo_bid, _s, bbo_ask = parts[1][4:].partition("/")
+    bbo_t = _opt_float(parts[2][6:])
+    return SendBook(
+        cloid=head[0].lower(), side=head[2],
+        bbo_bid=_opt_float(bbo_bid), bbo_ask=_opt_float(bbo_ask),
+        bbo_ms=int(bbo_t) if bbo_t is not None else None,
+        name=head[1], qty=_opt_float(head[3]), logged_ms=_line_ms(line))
+
+
+def format_send_book(sb: SendBook, block_ms: int, avg_px: float | None = None,
+                     *, label: bool = False) -> list[str]:
+    """내 주문 줄 아래 1~2줄 — ① 발주 때 bbo와 그 나이(발주 때 = PC 시각 기준이라 시계 오차 포함 /
+    블록 기준 = 같은 거래소 시계) ② 체결이 있으면 평균 체결가가 발주 때 가져갈 쪽 1호가보다 얼마나
+    불리했나(+면 불리). label=True면 줄 머리에 종목·방향·수량(한 tx에 주문이 여럿일 때)."""
+    buy = sb.side == "buy"
+    tag = (f"[{sb.name} {'매수' if buy else '매도'} {sb.qty:g}] "
+           if label and sb.qty is not None else "")
+
+    def num(v: float | None) -> str:
+        return f"{v:g}" if v is not None else "-"
+
+    def age(base: int | None) -> str:
+        return f"{base - sb.bbo_ms:,} ms" if base is not None and sb.bbo_ms is not None else "모름"
+
+    lines = [f"{tag}발주 때 bbo {num(sb.bbo_bid)}/{num(sb.bbo_ask)} — 호가 나이: 발주 때 "
+             f"{age(sb.logged_ms)}(PC 시계 오차 포함) / 블록 기준 {age(block_ms)}"]
+    ref = sb.bbo_ask if buy else sb.bbo_bid
+    if avg_px is None or ref is None or ref <= 0:
+        return lines
+    stale = (" ※ 호가가 낡음 — 비교는 참고만"
+             if sb.bbo_ms is None or block_ms - sb.bbo_ms > STALE_BOOK_MS else "")
+    diff = (avg_px - ref) if buy else (ref - avg_px)
+    side = "매도" if buy else "매수"
+    lines.append(f"{tag}평균 체결 {avg_px:,.3f} — 발주 때 {side} 1호가 {ref:g} "
+                 f"대비 {diff:+.3f} ({diff / ref * 10_000:+.1f}bp, +면 불리){stale}")
+    return lines
 
 
 def asset_id(dex_index: int, index: int) -> int:

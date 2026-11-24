@@ -330,3 +330,224 @@ def test_competitors_ahead_of_my_order_in_block() -> None:
     assert competitors_ahead(txs, 3) == []                      # 내 tx가 주문이 아니면 빈 목록
     s = summarize_block(9, {"blockTime": 1, "txs": txs}, me)
     assert list(s.mine_ahead) == [6] and len(s.mine_ahead[6]) == 4
+
+
+def test_send_book_ref_and_format() -> None:
+    # 발주 때 bbo(§8): 가져갈 쪽 1호가(매수 → 매도호가, 매도 → 매수호가)와 평균 체결가 비교
+    from kp_arb.hl_block_fees import SendBook, format_send_book
+
+    sb = SendBook("0x01", "buy", bbo_bid=803.3, bbo_ask=803.5, bbo_ms=1_000_000,
+                  name="sk_hynix", qty=30.0, logged_ms=1_000_050)
+    lines = format_send_book(sb, 1_000_412, 803.917)
+    # 호가 나이: 발주 때(로그 줄 시각 − bbo 시각)와 블록 기준 둘 다
+    assert lines[0] == ("발주 때 bbo 803.3/803.5 — 호가 나이: 발주 때 50 ms(PC 시계 오차 포함) / "
+                        "블록 기준 412 ms")
+    assert "발주 때 매도 1호가 803.5 대비 +0.417 (+5.2bp" in lines[1]   # 매수: 평균 − 매도 1호가
+    assert "낡음" not in lines[1] and len(lines) == 2
+    # 블록보다 3초 넘게 앞선 호가는 낡음 표시(구독을 뗀 종목의 마지막 값 등)
+    assert "낡음" in format_send_book(sb, 1_000_000 + 3_001, 803.917)[1]
+    # 한 tx에 주문이 여럿이면 줄 머리에 종목·방향·수량
+    assert format_send_book(sb, 1_000_412, None, label=True)[0].startswith(
+        "[sk_hynix 매수 30] 발주 때 bbo")
+    # 매도는 가져갈 쪽이 매수호가, 불리 = 매수 1호가 − 평균
+    sell = SendBook("0x02", "sell", bbo_bid=803.2, bbo_ask=803.5, bbo_ms=1_000_000)
+    lines = format_send_book(sell, 1_000_100, 802.8)
+    assert "발주 때 매수 1호가 803.2 대비 +0.400" in lines[1]
+    assert "발주 때 모름" in lines[0]                         # 로그 줄 시각을 모르면 모름
+    # 체결이 없거나 가져갈 쪽 1호가를 모르면 호가 줄만
+    assert len(format_send_book(sell, 1_000_100, None)) == 1
+    assert len(format_send_book(SendBook("0x03", "buy", bbo_bid=1.0), 5, 2.0)) == 1
+
+
+def test_run_prints_send_book_under_my_order(monkeypatch: Any, tmp_path: Any) -> None:
+    # 도구(run)가 hl_order 로그의 발주호가 줄을 cloid로 내 주문에 이어 찍는다(목 탐색기·목 체결)
+    import io
+    from datetime import datetime
+
+    from kp_arb import hl_block_fees_tool as tool
+    from kp_arb.hl_block_fees import FillSummary
+
+    base = 1_790_000_000_000
+    me = "0xme"
+    h0 = 1_000_000
+
+    def fake_details(h: int) -> dict[str, Any]:
+        txs: list[dict[str, Any]] = []
+        if h == h0 + 1:
+            txs = [{"user": me, "hash": "0xhash", "action": {
+                "type": "order", "grouping": "na", "orders": [
+                    {"a": 110022, "b": True, "p": "811.49", "s": "30", "c": "0xc1",
+                     "t": {"limit": {"tif": "Gtc"}}}]}}]
+        return {"blockTime": base + h * 70, "txs": txs}
+
+    start = datetime.fromtimestamp((base + h0 * 70 + 5) / 1000)
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    bbo_ms = base + (h0 + 1) * 70 - 412
+    (logs / f"hl_order_{start:%Y%m%d}.log").write_text(
+        f"{start:%Y-%m-%d %H:%M:%S},000 INFO 발주호가 cloid=0xc1 sk_hynix buy 30 | "
+        f"bbo 803.2/803.5 | bbo시각 {bbo_ms}\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(tool, "block_details", fake_details)
+    monkeypatch.setattr(tool, "asset_names", lambda: {110022: "xyz:SKHX"})
+    monkeypatch.setattr(tool, "_ref", [h0 - 10, base + (h0 - 10) * 70, 70.0])
+    monkeypatch.setattr(tool, "my_fills", lambda me_, t0, t1: {"0xhash": FillSummary(
+        oid=1, coin="xyz:SKHX", side="B", qty=30.0, avg_px=803.917, pieces=7,
+        first_ms=1, last_ms=1, crossed=True, fee=1.98, fee_token="USDC")})
+    asked: list[str] = []  # 블록 안 체결 순서(§9)의 체결 조회 — 실제 API 대신 목
+
+    def fake_fills(user: str, t0: int, t1: int) -> list[dict[str, Any]]:
+        asked.append(user)
+        return [{"hash": "0xhash", "coin": "xyz:SKHX", "side": "B", "px": "803.917",
+                 "sz": "30", "time": 1, "crossed": True, "oid": 1}]
+
+    monkeypatch.setattr(tool, "user_fills", fake_fills)
+    monkeypatch.setattr(tool, "PATH_GAP_S", 0.0)
+    out = io.StringIO()
+    tool.run(start, 0.1, me, out)
+    text = out.getvalue()
+    assert asked == ["0xme"]  # 같은 종목 주문을 낸 주소가 나뿐 → 내 체결만 조회
+    assert "== 블록 안 체결 순서 — 블록 1000001 " in text and "← 내 주문 블록 ==" in text
+    assert "Gtc → 체결 30 @ 803.917" in text and "== 블록별 체결가 흐름" in text
+    # --nopath(path=False)면 다른 주소 체결 조회를 하지 않는다
+    asked.clear()
+    quiet = io.StringIO()
+    tool.run(start, 0.1, me, quiet, path=False)
+    assert asked == [] and "블록 안 체결 순서" not in quiet.getvalue()
+    assert "      발주 때 bbo 803.2/803.5 — 호가 나이: 발주 때 " in text
+    assert "블록 기준 412 ms\n" in text
+    assert "평균 체결 803.917 — 발주 때 매도 1호가 803.5 대비 +0.417" in text
+
+
+def _order_tx(user: str, txh: str, buy: bool, sz: str, px: str, tif: str = "Ioc",
+              p: int | None = None, asset: int = 110022) -> dict[str, Any]:
+    return {"user": user, "hash": txh, "action": {
+        "type": "order", "grouping": {"p": p} if p else "na", "orders": [
+            {"a": asset, "b": buy, "p": px, "s": sz, "t": {"limit": {"tif": tif}}}]}}
+
+
+def _fill(txh: str, px: str, sz: str, side: str = "B", coin: str = "xyz:SKHX") -> dict[str, Any]:
+    return {"hash": txh, "coin": coin, "side": side, "px": px, "sz": sz, "time": 5,
+            "crossed": True, "oid": 1, "fee": "0.1", "feeToken": "USDC"}
+
+
+def test_taker_orders_and_tx_fills() -> None:
+    # 블록 안 체결 가격 변화(§9): 같은 종목의 IOC·GTC 주문만(ALO·다른 종목·취소 제외), 블록 순서대로
+    from kp_arb.hl_block_fees import taker_orders, tx_fills
+
+    txs = [
+        _order_tx("0xAA", "0xh1", True, "4.5", "804.5", p=12862),
+        _order_tx("0xbb", "0xh2", True, "1", "804", tif="Alo"),          # ALO 제외
+        {"user": "0xcc", "hash": "0xh3", "action": {"type": "cancel", "cancels": []}},
+        _order_tx("0xdd", "0xh4", False, "2", "803", tif="Gtc"),
+        _order_tx("0xee", "0xh5", True, "3", "10", asset=7),             # 다른 종목 제외
+    ]
+    got = taker_orders(txs, {110022})
+    assert [(o.index, o.user, o.txh, o.buy, o.tif, o.p, o.sz, o.px) for o in got] == [
+        (0, "0xaa", "0xh1", True, "Ioc", 12862, 4.5, 804.5),
+        (3, "0xdd", "0xh4", False, "Gtc", None, 2.0, 803.0)]
+    # 한 주소의 체결 조각 → 그 종목만 tx 해시별(최저·최고·평균)
+    fills = [_fill("0xh1", "805.1", "1"), _fill("0xh1", "805.4", "3"),
+             _fill("0xh1", "999", "9", coin="xyz:SMSN"), _fill("0xzz", "1", "1")]
+    by_tx = tx_fills(fills, "xyz:SKHX")
+    fs = by_tx["0xh1"]
+    assert (fs.qty, fs.lo_px, fs.hi_px, fs.pieces) == (4.0, 805.1, 805.4, 2)
+    assert abs(fs.avg_px - 805.325) < 1e-9 and "0xzz" in by_tx
+
+
+def test_format_path_row_summary_flow_and_heights() -> None:
+    from kp_arb.hl_block_fees import (
+        PathRow,
+        format_path_flow,
+        format_path_row,
+        format_path_summary,
+        path_heights,
+        taker_orders,
+        tx_fills,
+    )
+
+    txs = [
+        _order_tx("0x1111111111aa", "0xa", True, "4.5", "804.5", p=12862),   # 체결 없음
+        _order_tx("0x2222222222bb", "0xb", True, "9", "806", p=5000),        # 일부 체결
+        _order_tx("0x3333333333cc", "0xc", True, "1", "806"),                # 조회 실패
+        _order_tx("0xme", "0xm", True, "30", "813.51", tif="Gtc"),           # 나
+        _order_tx("0x4444444444dd", "0xd", False, "2", "803"),               # 반대 방향
+    ]
+    orders = taker_orders(txs, {110022})
+    fb = tx_fills([_fill("0xb", "805.1", "2"), _fill("0xb", "805.3", "3")], "xyz:SKHX")["0xb"]
+    fm = tx_fills([_fill("0xm", "805.61", "10"), _fill("0xm", "805.9", "20")], "xyz:SKHX")["0xm"]
+    fd = tx_fills([_fill("0xd", "803.2", "2", side="A")], "xyz:SKHX")["0xd"]
+    rows: list[PathRow] = [(orders[0], None, False, False), (orders[1], fb, False, False),
+                           (orders[2], None, False, True), (orders[3], fm, True, False),
+                           (orders[4], fd, False, False)]
+    assert format_path_row(rows[0]).endswith("매수 4.5 지정 804.5 Ioc 1.2862bp → 체결 없음")
+    assert "0x11111111…" in format_path_row(rows[0])
+    assert format_path_row(rows[1]).endswith(
+        "매수 9 지정 806 Ioc 0.5bp → 체결 5 @ 805.1~805.3 (평균 805.220, 2조각 — 일부)")
+    assert format_path_row(rows[2]).endswith("→ 체결 조회 실패")
+    line = format_path_row(rows[3])
+    assert " 나 " in line and "Gtc → 체결 30 @ 805.61~805.9" in line and "일부" not in line
+    assert format_path_row(rows[4]).endswith(
+        "매도 2 지정 803 Ioc → 체결 2 @ 803.2 (평균 803.200, 1조각)")
+    # 내 방향(매수) 요약: 내 앞 같은 방향 3건 중 체결 1건, 조회 실패 1건. 반대 방향은 세지 않는다
+    assert format_path_summary(rows) == [
+        "매수: 내 앞 같은 방향 주문 3건 — 그중 체결 1건(수량 합 5, 가격 805.1~805.3), "
+        "조회 실패 1건 / 내 체결 805.61~805.9"]
+    assert format_path_summary(rows[:3]) == []                # 내 주문이 없는 블록은 요약 없음
+    assert format_path_summary([rows[0], rows[3]]) == [
+        "매수: 내 앞 같은 방향 주문 1건 — 체결된 것 없음 / 내 체결 805.61~805.9"]
+    # 블록별 흐름: 방향마다 한 줄, 체결이 한 번도 없는 방향은 줄이 없다
+    flow = format_path_flow([("09:01:37.359", [rows[0]]), ("09:01:37.429", rows)])
+    assert flow == [
+        "매수 체결: 09:01:37.359 체결 없음 → 09:01:37.429 805.1~805.9(35)?",
+        "매도 체결: 09:01:37.359 체결 없음 → 09:01:37.429 803.2(2)"]
+    assert format_path_flow([("t", [rows[0]])]) == ["체결 없음"]
+    # 앞뒤 블록: 받아 둔 블록만, 겹치면 한 번
+    assert path_heights([10, 12], {8, 9, 10, 11, 12, 14}, 1) == [9, 10, 11, 12]
+    assert path_heights([10], {9, 10, 11}, 0) == [10]
+    assert path_heights([10], {10}, 3) == [10]
+
+
+def test_fill_path_lines_covers_neighbor_blocks(monkeypatch: Any) -> None:
+    # 도구: 내 주문 블록과 앞뒤 블록의 체결 순서 — 주소당 한 번만 조회(목), 상한 밖은 조회 실패 표시
+    from kp_arb import hl_block_fees_tool as tool
+
+    me = "0xME"
+    blocks = {
+        100: {"blockTime": 1_790_000_000_000, "txs": [
+            _order_tx("0xaa", "0xa0", True, "5", "804")]},
+        101: {"blockTime": 1_790_000_000_070, "txs": [
+            _order_tx("0xaa", "0xa1", True, "4", "804.5"),
+            _order_tx("0xbb", "0xb1", True, "3", "804.4"),
+            _order_tx(me, "0xm1", True, "30", "813.51", tif="Gtc")]},
+        102: {"blockTime": 1_790_000_000_140, "txs": []},
+        103: {"blockTime": 1_790_000_000_210, "txs": [
+            _order_tx("0xcc", "0xc3", True, "9", "900")]},      # around=1 밖 — 보이지 않는다
+    }
+    calls: list[tuple[str, int, int]] = []
+
+    def fake_fills(user: str, t0: int, t1: int) -> list[dict[str, Any]] | None:
+        calls.append((user, t0, t1))
+        return {"0xme": [_fill("0xm1", "805.61", "30")],
+                "0xaa": [_fill("0xa0", "804", "5")],
+                "0xbb": None}[user]                              # 0xbb는 조회 실패
+
+    monkeypatch.setattr(tool, "user_fills", fake_fills)
+    monkeypatch.setattr(tool, "PATH_GAP_S", 0.0)
+    lines = tool.fill_path_lines(blocks, [101], me, {110022: "xyz:SKHX"}, around=1)
+    text = "\n".join(lines)
+    # 주소당 한 번, 세 블록(100~102) 구간 ±1초로 묶어서. 0xcc(블록 103)는 조회하지 않는다
+    assert [c[0] for c in calls] == ["0xme", "0xaa", "0xbb"]
+    assert {(c[1], c[2]) for c in calls} == {(1_790_000_000_000 - 1000, 1_790_000_000_140 + 1000)}
+    assert "블록 100 " in text and "블록 102 " in text and "블록 103" not in text
+    assert "블록 101 " in text and "xyz:SKHX ← 내 주문 블록 ==" in text
+    assert "매수 5 지정 804 Ioc → 체결 5 @ 804 (평균 804.000, 1조각)" in text      # 앞 블록
+    assert "매수 4 지정 804.5 Ioc → 체결 없음" in text
+    assert "매수 3 지정 804.4 Ioc → 체결 조회 실패" in text
+    assert "(이 종목의 IOC·GTC 주문 없음)" in text                                  # 뒤 블록
+    assert "매수: 내 앞 같은 방향 주문 2건 — 체결된 것 없음, 조회 실패 1건 / 내 체결 805.61" in text
+    assert "매수 체결: " in text and " 804(5) → " in text and "805.61(30)?" in text
+    # 내 주문이 없으면 아무것도 조회하지 않는다
+    calls.clear()
+    assert tool.fill_path_lines(blocks, [], me, {110022: "xyz:SKHX"}) == []
+    assert calls == []

@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from .domain.enums import Venue
-from .domain.models import OrderIntent
+from .domain.models import OrderIntent, Quote
 
 HL_LOGGER = "kp_arb.order.hl"
 LS_LOGGER = "kp_arb.order.ls"
@@ -63,6 +63,30 @@ def order_requested(intent: OrderIntent, *, price: float | None = None) -> None:
     """
     extra = f" @ {price}" if price is not None and intent.price is None else ""
     logger_for(intent.venue).info("발주요청 %s%s%s", _src(intent), _fmt(intent), extra)
+
+
+def _num(v: float | None) -> str:
+    return f"{v:.10g}" if v is not None else "-"  # 유효 10자리(%g의 6자리에서 깎이지 않게)
+
+
+def send_book_text(intent: OrderIntent, cloid: str | None, quote: Quote | None) -> str:
+    """발주 시점 HL bbo 한 줄(순수, DESIGN-hl-priority-fee §8) — 블록 조사 도구가
+    hl_block_fees.parse_send_book으로 읽는다. bbo(1호가)만(사용자 2026-11-24 "5호가까지 남길 필요
+    없이 bbo만"), 시각은 거래소 시각(ms). bbo를 아직 못 받았으면 호가 없음."""
+    head = (f"cloid={cloid or '-'} {intent.underlying.value} {intent.side.value} "
+            f"{intent.qty:g}")
+    if quote is None or (quote.bbo_bid is None and quote.bbo_ask is None):
+        return f"{head} | 호가 없음"
+    ts = str(int(quote.bbo_ts)) if quote.bbo_ts else "-"
+    return f"{head} | bbo {_num(quote.bbo_bid)}/{_num(quote.bbo_ask)} | bbo시각 {ts}"
+
+
+def hl_send_book(intent: OrderIntent, cloid: str | None, quote: Quote | None) -> None:
+    """발주호가 — HL 주문을 보내기 직전의 그 종목 호가(§8). 기록 실패가 발주를 막지 않는다."""
+    try:
+        logging.getLogger(HL_LOGGER).info("발주호가 %s", send_book_text(intent, cloid, quote))
+    except Exception:  # noqa: BLE001 - 로그 전용
+        logging.getLogger(HL_LOGGER).warning("발주호가 기록 실패", exc_info=True)
 
 
 def order_placed(intent: OrderIntent, order_id: str, response: Any = None) -> None:

@@ -11,6 +11,11 @@ p ÷ 10,000 = bp. 순수 로직은 hl_block_fees.py, 여기는 네트워크·파
   --me    내 주소(없으면 키링 HL_ACCOUNT_ADDRESS). 시각은 이 PC 시간대.
   --ours  우리 종목(xyz:SMSN·SKHX·HYUNDAI)만 / --coin xyz:SKHX,xyz:SMSN 고른 종목만(기본 = HL 전체).
   --who   주소별 행동(메이커형(LP)/테이커형, 종류별 건수, 취소, 낸 수수료). 신원은 체인에 없다.
+  체결 순서: 내 주문이 든 블록과 그 앞뒤 블록에서, 같은 종목에 IOC·GTC 주문을 낸 주소들의 체결을 HL
+    공개 API로 조회해(주소당 한 번, 3초 간격, 30개까지) 누가 얼마에 체결됐는지 블록 순서대로 보여
+    준다. 코어와 같은 IP의 요청 한도를 같이 쓴다.
+  --around N  앞뒤로 볼 블록 수(기본 1, 0~10; 조사 구간 안에서 받은 블록만).
+  --nopath    체결 순서를 뽑지 않는다(다른 주소 체결 조회 없음).
 탐색기 한도: 오래된 블록은 **하루 100블록**(IP당, 실측 2026-11-18 "More than 100 archived blocks
   queried in one day"). 3초 조사 = 블록 약 42개 + 탐색 수 회라 하루 한두 날치가 상한. 한도에 걸리면
   그날은 실패로 적고 남은 날은 건너뛴다(내일 이어서).
@@ -31,6 +36,9 @@ from typing import Any, TextIO
 from .hl_block_fees import (
     BlockSummary,
     DayRow,
+    PathRow,
+    SendBook,
+    TakerOrder,
     asset_id,
     day_row,
     find_block_at,
@@ -38,16 +46,24 @@ from .hl_block_fees import (
     format_block_line,
     format_day_table,
     format_fill,
+    format_path_flow,
+    format_path_row,
+    format_path_summary,
     format_positions,
+    format_send_book,
     format_summary,
     format_users,
     ioc_positions,
     kst,
     merge_summaries,
     merge_users,
+    parse_send_book,
+    path_heights,
     summarize_block,
     summarize_fills,
+    taker_orders,
     top_paid_assets,
+    tx_fills,
     weekdays_between,
 )
 
@@ -154,6 +170,99 @@ def my_fills(me: str, t0: int, t1: int) -> dict[str, Any]:
     return summarize_fills(fills if isinstance(fills, list) else [])
 
 
+PATH_GAP_S = 3.0       # 체결 조회 사이 쉼 — info 무게 20, IP당 분당 1200을 코어와 같이 쓴다(§9)
+PATH_MAX_USERS = 30    # 체결을 조회할 주소 수 상한(내 주문 블록의 주소 먼저, 그다음 가까운 블록 순)
+PATH_AROUND = 1        # 내 주문 블록의 앞뒤로 같이 보여 줄 블록 수(기본) — --around N 으로 바꾼다
+PATH_AROUND_MAX = 10
+
+
+def user_fills(user: str, t0: int, t1: int) -> list[dict[str, Any]] | None:
+    """한 주소의 체결 조각(공개 info userFillsByTime, 읽기 전용). 429면 10초 쉬고 한 번 더.
+    실패하면 None(그 주소는 "체결 조회 실패"로 적는다)."""
+    for attempt in range(2):
+        try:
+            fills = _post(INFO_URL, {"type": "userFillsByTime", "user": user,
+                                     "startTime": t0, "endTime": t1})
+            return fills if isinstance(fills, list) else []
+        except urllib.error.HTTPError as exc:
+            if exc.code != 429 or attempt:
+                return None
+            print("  체결 조회 요청 한도(429) — 10초 쉬고 다시", flush=True)
+            time.sleep(10)
+        except Exception:  # noqa: BLE001 - 조회 실패는 그 주소만 빼고 계속
+            return None
+    return None
+
+
+def fill_path_lines(blocks: dict[int, dict[str, Any]], my_heights: list[int], me: str,
+                    names: dict[int, str], around: int = PATH_AROUND) -> list[str]:
+    """"블록 안 체결 순서" 줄들(DESIGN-hl-priority-fee §9). blocks = 조사 구간에서 받은 블록 원문
+    전부, my_heights = 내 주문이 든 블록. 내 블록과 그 앞뒤 around개 블록(받아 둔 것만 — 더 받지
+    않는다)에서, 내가 주문한 종목에 즉시 체결될 수 있는 주문을 낸 주소들의 체결을 조회해(주소당 한
+    번, PATH_GAP_S 간격) 블록 순서·블록 안 순서대로 늘어놓는다. 네트워크는 user_fills만."""
+    me_l = me.lower()
+    my_assets: set[int] = set()
+    for h in my_heights:
+        txs = blocks[h].get("txs") or []
+        my_assets |= {o.asset for o in taker_orders(txs, _all_assets(txs)) if o.user == me_l}
+    if not my_assets:
+        return []
+    heights = path_heights(my_heights, set(blocks), around)
+    # (높이, 블록 시각, 종목, 주문들) — 블록 순서, 종목 번호 순서
+    plans: list[tuple[int, int, int, list[TakerOrder]]] = [
+        (h, int(blocks[h].get("blockTime") or 0), asset,
+         taker_orders(blocks[h].get("txs") or [], {asset}))
+        for h in heights for asset in sorted(my_assets)]
+    # 조회할 주소 — 내 블록에 나온 주소 먼저, 그다음 내 블록에 가까운 블록 순(상한에 걸릴 때 대비)
+    near = sorted(plans, key=lambda p: min(abs(p[0] - m) for m in my_heights))
+    others: list[str] = []
+    for _h, _t, _a, orders in near:
+        for o in orders:
+            if o.user != me_l and o.user not in others:
+                others.append(o.user)
+    picked = [me_l, *others[:PATH_MAX_USERS]]
+    t0 = min(t for _h, t, _a, _o in plans) - 1000
+    t1 = max(t for _h, t, _a, _o in plans) + 1000
+    got: dict[str, list[dict[str, Any]] | None] = {}
+    for n, user in enumerate(picked, 1):
+        print(f"  체결 조회 {n}/{len(picked)} (주소당 {PATH_GAP_S:g}초 간격)", flush=True)
+        got[user] = user_fills(user, t0, t1)
+        if n < len(picked):
+            time.sleep(PATH_GAP_S)
+    lines: list[str] = []
+    flow: list[tuple[str, list[PathRow]]] = []
+    for h, t, asset, orders in plans:
+        coin = names.get(asset, str(asset))
+        mark = " ← 내 주문 블록" if h in my_heights else ""
+        lines.append("")
+        lines.append(f"== 블록 안 체결 순서 — 블록 {h} {kst(t)} {coin}{mark} ==")
+        rows: list[PathRow] = []
+        for o in orders:
+            fills = got.get(o.user)
+            fs = tx_fills(fills, coin).get(o.txh) if fills is not None else None
+            rows.append((o, fs, o.user == me_l, fills is None))  # None = 조회 실패·상한 밖
+            lines.append("  " + format_path_row(rows[-1]))
+        if not orders:
+            lines.append("  (이 종목의 IOC·GTC 주문 없음)")
+        for line in format_path_summary(rows):
+            lines.append("  " + line)
+        flow.append((f"{kst(t)} {coin}" if len(my_assets) > 1 else kst(t), rows))
+    lines.append("")
+    lines.append("== 블록별 체결가 흐름 (블록 순서, 그 블록에서 체결된 가격 범위) ==")
+    for line in format_path_flow(flow):
+        lines.append("  " + line)
+    if len(others) > PATH_MAX_USERS:
+        lines.append(f"  (주소 {len(others)}개 중 {PATH_MAX_USERS}개만 조회 — 나머지는 "
+                     "'체결 조회 실패'로 표시)")
+    return lines
+
+
+def _all_assets(txs: list[dict[str, Any]]) -> set[int]:
+    """블록에 나온 주문의 자산 번호 전부 — 내 주문의 종목을 찾는 용도."""
+    return {int(o["a"]) for tx in txs for o in ((tx.get("action") or {}).get("orders") or [])
+            if isinstance(o.get("a"), int)}
+
+
 def default_me() -> str | None:
     try:
         from .config import default_secrets
@@ -164,7 +273,8 @@ def default_me() -> str | None:
 
 
 def run(start: datetime, seconds: float, me: str | None, out: TextIO,
-        coins: tuple[str, ...] = (), who: bool = False) -> DayRow:
+        coins: tuple[str, ...] = (), who: bool = False, path: bool = True,
+        around: int = PATH_AROUND) -> DayRow:
     """한 구간 조사 → 화면·파일에 찍고, 날짜별 표용 IOC 합계 한 줄(DayRow)을 돌려준다."""
     def say(line: str = "") -> None:
         print(line, flush=True)
@@ -219,8 +329,12 @@ def run(start: datetime, seconds: float, me: str | None, out: TextIO,
     _ref[0], _ref[1] = h, t_first
     first_h = h
     summaries: list[BlockSummary] = []
+    raw_blocks: dict[int, dict[str, Any]] = {}
     while True:
-        s = summarize_block(h, first if h == first_h else block_details(h), me, assets)
+        blk = first if h == first_h else block_details(h)
+        s = summarize_block(h, blk, me, assets)
+        if path and me:  # 블록 원문을 들고 있는다(블록 안 체결 순서 §9 — 앞뒤 블록까지)
+            raw_blocks[h] = blk
         summaries.append(s)
         say(format_block_line(s))
         if s.time_ms >= t1 or len(summaries) >= 200:
@@ -250,6 +364,7 @@ def run(start: datetime, seconds: float, me: str | None, out: TextIO,
         say("== 내 주문 (체결 = 체인 기록 userFills를 tx 해시로 이음; 구간 끝 +60초까지) ==")
         fills = my_fills(me or "", summaries[0].time_ms - 1000, summaries[-1].time_ms + 60_000)
         sent = send_times_for(start)  # cloid → 발주요청 시각(ms) — hl_order 로그가 있으면
+        books = send_books_for(start)  # cloid → 발주 때 호가(§8)
         for s, i, a, txh in mine:
             orders = a.get("orders") or []
             desc = ", ".join(
@@ -267,6 +382,20 @@ def run(start: datetime, seconds: float, me: str | None, out: TextIO,
                 say(f"      {format_ahead(s.mine_ahead[i])}")
             fs = fills.get(txh)
             say(f"      {format_fill(fs)}" if fs else "      체결 없음(구간 안)")
+            for o in orders:  # 발주 때 호가(§8) — 코어 로그에 발주호가 줄이 있을 때만
+                sb = books.get(str(o.get("c")).lower())
+                if sb is not None:
+                    # 한 tx에 주문이 여럿이면 체결 요약(tx 단위)과 1:1이 아니라 체결가 비교는 생략
+                    avg = fs.avg_px if fs is not None and len(orders) == 1 else None
+                    for line in format_send_book(sb, s.time_ms, avg, label=len(orders) > 1):
+                        say(f"      {line}")
+        my_heights = sorted({s.height for s, _i, a, _h in mine if a.get("type") == "order"})
+        if path and me and my_heights:
+            say()
+            say("블록 안 체결 순서를 뽑는 중 — 같은 종목 주문을 낸 주소들의 체결을 조회"
+                "(HL 공개 API, --nopath 로 끔)")
+            for line in fill_path_lines(raw_blocks, my_heights, me, names, around):
+                say(line)
     elif me:
         say()
         say("(이 구간에 내 주문 없음)")
@@ -279,26 +408,43 @@ _PACKET_CLOID = re.compile(r'"c": "(0x[0-9a-f]+)"')
 def send_times_for(start: datetime) -> dict[str, int]:
     """그날 hl_order 로그(현재 폴더 logs/ 또는 real_log/core_<날짜>/)에서 요청패킷의 cloid →
     발주요청 시각(ms). 없으면 빈 dict(대기 시간 표시만 생략)."""
+    out: dict[str, int] = {}
+    last_req: int | None = None
+    for line in order_log_lines(start):
+        if " 발주요청 " in line:
+            try:
+                last_req = int(datetime.strptime(line[:23], "%Y-%m-%d %H:%M:%S,%f")
+                               .timestamp() * 1000)
+            except ValueError:
+                last_req = None
+            continue
+        if "요청패킷" in line and last_req is not None:
+            for c in _PACKET_CLOID.findall(line):
+                out[c] = last_req
+    return out
+
+
+def order_log_lines(start: datetime) -> list[str]:
+    """그날 hl_order 로그의 줄들 — 현재 폴더 logs/ 먼저, 없으면 real_log/core_<날짜>/. 없으면 빈
+    목록."""
     day = f"{start:%Y%m%d}"
     for base in (Path.cwd() / "logs", Path.cwd() / "real_log" / f"core_{day}"):
         path = base / f"hl_order_{day}.log"
-        if not path.exists():
-            continue
-        out: dict[str, int] = {}
-        last_req: int | None = None
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            if " 발주요청 " in line:
-                try:
-                    last_req = int(datetime.strptime(line[:23], "%Y-%m-%d %H:%M:%S,%f")
-                                   .timestamp() * 1000)
-                except ValueError:
-                    last_req = None
-                continue
-            if "요청패킷" in line and last_req is not None:
-                for c in _PACKET_CLOID.findall(line):
-                    out[c] = last_req
-        return out
-    return {}
+        if path.exists():
+            return path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return []
+
+
+def send_books_for(start: datetime) -> dict[str, SendBook]:
+    """그날 hl_order 로그의 ``발주호가`` 줄 → cloid별 발주 시점 호가(DESIGN-hl-priority-fee §8).
+    로그가 없거나 옛 빌드 로그면 빈 dict(그 줄만 생략)."""
+    out: dict[str, SendBook] = {}
+    for line in order_log_lines(start):
+        if "발주호가 " in line:
+            sb = parse_send_book(line)
+            if sb is not None:
+                out[sb.cloid] = sb
+    return out
 
 
 def parse_days(text: str) -> list[date]:
@@ -339,6 +485,18 @@ def main(argv: list[str]) -> int:
     who = "--who" in args
     if who:
         args.remove("--who")
+    path = "--nopath" not in args  # 블록 안 체결 순서(§9) — 다른 주소 체결 조회를 끄는 스위치
+    if not path:
+        args.remove("--nopath")
+    around = PATH_AROUND
+    if "--around" in args:  # 내 주문 블록의 앞뒤 몇 블록까지 체결 순서를 볼지(§9)
+        i = args.index("--around")
+        try:
+            around = max(0, min(int(args[i + 1]), PATH_AROUND_MAX))
+        except (IndexError, ValueError):
+            print("--around 뒤에는 블록 수(0~10)를 적습니다")
+            return 2
+        del args[i:i + 2]
     if len(args) < 2:
         print(__doc__)
         return 2
@@ -365,7 +523,7 @@ def main(argv: list[str]) -> int:
         print(f"결과 파일: {out_path}", flush=True)
         with open(out_path, "w", encoding="utf-8") as out:
             try:
-                rows.append(run(start, seconds, me, out, coins, who))
+                rows.append(run(start, seconds, me, out, coins, who, path, around))
             except Exception as exc:  # noqa: BLE001 - 화면에 원인을 보여 주고(여러 날이면 다음 날로)
                 why = str(exc) if isinstance(exc, ExplorerError) else f"{type(exc).__name__}: {exc}"
                 msg = f"실패: {why}"

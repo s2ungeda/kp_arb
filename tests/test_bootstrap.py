@@ -2247,3 +2247,57 @@ async def test_refresh_quote_plan_keeps_last_hl_values_of_unsubscribed_symbol() 
     assert system.trades[(hynix, Instrument.HL_PERP, "hl")] == 100.5
     assert (SAMSUNG, Instrument.HL_PERP, "hl") in system.quotes
     assert system.trades[(SAMSUNG, Instrument.HL_PERP, "hl")] == 100.5
+
+
+async def test_hl_place_logs_send_book_before_sending(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # 발주 시점 HL 호가(DESIGN-hl-priority-fee §8): 한 건(place)·묶음(place_many) 모두 게이트웨이로
+    # 보내기 **전에** 그 종목 호가를 hl_order 로그에 남긴다. 한도에 걸려 안 보낸 주문은 안 남긴다.
+    import logging
+    from collections.abc import Sequence
+
+    from kp_arb.bootstrap import DailyLimitExceeded
+    from kp_arb.gateways.base import PlaceResult
+    from kp_arb.gateways.mock_hl import MockHLGateway
+
+    seen: list[int] = []  # 게이트웨이가 불린 순간까지 찍힌 발주호가 줄 수
+
+    def count() -> int:
+        return sum(1 for r in caplog.records if r.getMessage().startswith("발주호가 "))
+
+    class HL(MockHLGateway):
+        async def place_order(self, intent: OrderIntent, *, cloid: str | None = None) -> str:
+            seen.append(count())
+            return "P1"
+
+        async def place_orders(self, intents: Sequence[OrderIntent],
+                               cloids: Sequence[str | None] | None = None
+                               ) -> list[PlaceResult]:
+            seen.append(count())
+            return [PlaceResult(f"M{n}") for n, _ in enumerate(intents)]
+
+    def intent(u: Underlying = SAMSUNG) -> OrderIntent:
+        return OrderIntent(venue=Venue.HYPERLIQUID, underlying=u, instrument=Instrument.HL_PERP,
+                           side=Side.BUY, qty=3, price=163.9)
+
+    system, _, _ = _system([])
+    system._hl = HL()
+    system.quotes[(SAMSUNG, Instrument.HL_PERP, "hl")] = Quote(
+        underlying=SAMSUNG, instrument=Instrument.HL_PERP, bid=163.4, ask=163.5, ts=1.0,
+        market="hl", bids=[(163.4, 12.0)], asks=[(163.5, 7.0), (163.6, 20.0)],
+        bbo_bid=163.4, bbo_ask=163.5, bbo_ts=2000.0, depth_ts=1000.0)
+    with caplog.at_level(logging.INFO, logger="kp_arb.order.hl"):
+        await system.place(intent(), cloid="0xaa")
+        await system.place_many([intent(), intent(Underlying.SK_HYNIX)], ["0xbb", "0xcc"])
+        assert seen == [1, 3]  # 보내기 전에 이미 찍혀 있다(한 건 1줄, 묶음은 2줄 더)
+        msgs = [r.getMessage() for r in caplog.records
+                if r.getMessage().startswith("발주호가 ")]
+        assert msgs[0] == "발주호가 cloid=0xaa samsung buy 3 | bbo 163.4/163.5 | bbo시각 2000"
+        assert msgs[1].startswith("발주호가 cloid=0xbb samsung buy 3 | bbo 163.4/163.5")
+        assert msgs[2] == "발주호가 cloid=0xcc sk_hynix buy 3 | 호가 없음"  # 호가가 없는 종목
+        # 일일 한도에 걸려 보내지 않은 주문은 발주호가도 없다
+        system.hl_daily_limit_usdc = 1.0
+        with pytest.raises(DailyLimitExceeded):
+            await system.place(intent(), cloid="0xdd")
+        assert count() == 3

@@ -108,3 +108,45 @@ def test_no_source_omits_tag(caplog: pytest.LogCaptureFixture) -> None:
         order_log.order_requested(_ls())  # source="" 기본
     rec = [r for r in caplog.records if r.name == "kp_arb.order.ls"]
     assert rec and "[" not in rec[-1].message
+
+
+def test_send_book_text_round_trips_through_block_tool_parser() -> None:
+    # 발주호가 줄(DESIGN-hl-priority-fee §8) — 코어가 쓴 형식을 블록 조사 도구의 파서가 읽는다.
+    # bbo(1호가)만 남긴다(사용자 2026-11-24 "5호가까지 남길 필요 없이 bbo만")
+    from kp_arb.domain.models import Quote
+    from kp_arb.hl_block_fees import parse_send_book
+
+    q = Quote(underlying=Underlying.SAMSUNG, instrument=Instrument.HL_PERP, bid=163.4,
+              ask=163.5, ts=1.0, market="hl",
+              bids=[(163.4, 12.0), (163.3, 5.5)], asks=[(163.5, 7.0), (163.6, 20.0)],
+              bbo_bid=163.45, bbo_ask=163.5, bbo_ts=1794870000100.0, depth_ts=1794870000012.0)
+    text = order_log.send_book_text(_hl(30), "0xABCDEF", q)
+    assert text == "cloid=0xABCDEF samsung buy 30 | bbo 163.45/163.5 | bbo시각 1794870000100"
+    sb = parse_send_book("2026-11-23 09:01:36,588 INFO 발주호가 " + text)
+    assert sb is not None and sb.cloid == "0xabcdef" and sb.side == "buy"
+    assert (sb.bbo_bid, sb.bbo_ask, sb.bbo_ms) == (163.45, 163.5, 1794870000100)
+    assert sb.name == "samsung" and sb.qty == 30 and sb.logged_ms is not None
+    # 줄 머리에 시각이 없으면 찍은 시각은 모름
+    bare = parse_send_book("x 발주호가 " + text)
+    assert bare is not None and bare.logged_ms is None
+    # bbo를 아직 못 받았거나 호가가 없으면 "호가 없음" — 도구는 건너뛴다. cloid 없음도 마찬가지
+    no_bbo = Quote(underlying=Underlying.SAMSUNG, instrument=Instrument.HL_PERP, bid=163.4,
+                   ask=163.5, ts=1.0, market="hl")
+    for quote in (None, no_bbo):
+        line = order_log.send_book_text(_hl(30), "0x01", quote)
+        assert line.endswith("| 호가 없음") and parse_send_book("x 발주호가 " + line) is None
+    assert parse_send_book("x 발주호가 " + order_log.send_book_text(_hl(30), None, q)) is None
+    assert parse_send_book("2026-11-23 09:01:36,588 INFO 발주요청 [자동M] samsung") is None
+    # 방향 칸이 buy/sell이 아니거나 시각이 숫자가 아니면 건너뛰거나 모름으로(도구가 죽지 않게)
+    assert parse_send_book("x 발주호가 " + text.replace(" buy ", " hold ")) is None
+    odd = parse_send_book("x 발주호가 " + text.replace("1794870000100", "inf"))
+    assert odd is not None and odd.bbo_ms is None
+
+
+def test_hl_send_book_logs_and_never_raises(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.INFO, logger="kp_arb.order.hl"):
+        order_log.hl_send_book(_hl(30), "0x01", None)
+        order_log.hl_send_book(_hl(30), "0x01", object())  # type: ignore[arg-type]  # 깨진 호가
+    msgs = [r.message for r in caplog.records if r.name == "kp_arb.order.hl"]
+    assert msgs[0].startswith("발주호가 cloid=0x01 samsung buy 30 | 호가 없음")
+    assert "발주호가 기록 실패" in msgs[1]  # 예외를 삼키고 경고만 — 발주는 계속

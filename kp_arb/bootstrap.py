@@ -1310,6 +1310,7 @@ class LiveSystem:
             cloid = self._hl.new_cloid()
         if cloid:
             self._hl_pending[cloid] = intent
+        self._log_hl_send_book(intent, cloid)  # 발주 시점 호가(priority-fee §8)
         try:
             order_id = await self._hl.place_order(intent, cloid=cloid)
         except Exception as exc:
@@ -1324,6 +1325,12 @@ class LiveSystem:
         # 발주 즉시체결 (수량, 평균가) | None — 응답 직후 바로 꺼낸다(다른 발주가 끼기 전)
         self._adopt_hl_order(order_id, intent, self._hl.pop_place_fill())
         return order_id
+
+    def _log_hl_send_book(self, intent: OrderIntent, cloid: str | None) -> None:
+        """HL 주문을 보내기 직전, 그 종목의 HL bbo(1호가)와 그 거래소 시각을 hl_order 로그에 한 줄
+        (DESIGN-hl-priority-fee §8 — 블록 조사에서 체결가와 맞대어 본다). 로그 전용."""
+        order_log.hl_send_book(
+            intent, cloid, self.quotes.get((intent.underlying, Instrument.HL_PERP, "hl")))
 
     def _adopt_hl_order(self, order_id: str, intent: OrderIntent,
                         place_fill: tuple[float, float] | None) -> None:
@@ -1399,6 +1406,8 @@ class LiveSystem:
         if not send_idx:
             return [r if r is not None else PlaceResult(None, error="no result") for r in out]
         picked = [intents[i] for i in send_idx]
+        for intent, cloid in zip(picked, send_cloids, strict=True):
+            self._log_hl_send_book(intent, cloid)  # 발주 시점 호가(priority-fee §8)
         try:
             results = await self._hl.place_orders(picked, send_cloids)
         except Exception as exc:  # noqa: BLE001 - 게이트웨이가 통째로 실패 → 전부 결과 모름
