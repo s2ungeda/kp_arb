@@ -5,6 +5,7 @@ from kp_arb.domain.enums import Underlying
 from kp_arb.nxt_open_screen import (
     base_text,
     frac_of,
+    missing_rates_text,
     monitor_text,
     opt_qty_of,
     opt_qty_text,
@@ -39,9 +40,10 @@ def test_settings_payload_from_inputs() -> None:
     assert body["cmd"] == "nxt_open_settings" and body["underlying"] == "sk_hynix"
     assert body["open_hms"] == "08:00:00" and (body["start_s"], body["end_s"]) == (0.5, 5.0)
     assert body["entries"][0] == {"spread": 0.012, "qty": 100, "price_spread": 0.009,
-                                  "target_profit": None, "auto_exit": False}
+                                  "target_profit": None, "stop_rate": None}
     assert body["entries"][2] == {"spread": None, "qty": 0, "price_spread": None,
-                                  "target_profit": None, "auto_exit": False}
+                                  "target_profit": None, "stop_rate": None}
+    assert body["stop_price_rate"] is None  # 11-25 손절가율 — 빈 칸은 없음
     # 11-17 호가 필터 줄: 빈 칸은 없음(None) — 셋 다 필수라 코어가 실행 켜기를 거부(답 6 "가")
     assert (body["sum5_qty"], body["exclude_qty"], body["min_spread"]) == (None, None, None)
     assert body["exits"][0]["spread"] == -0.004
@@ -51,14 +53,22 @@ def test_settings_payload_from_inputs() -> None:
     assert body2["open_hms"] == "08:00:00" and (body2["start_s"], body2["end_s"]) == (0.5, 5.0)
     assert body2["entries"] == []
     # 2026-10-29 추가 칸: 윗줄 HL기준시간·범위제한(%), 단의 목표수익률(%, 11-17 — 옛 청산가 자리)·
-    # 자동청산 체크. 11-17 호가 필터 줄(5호가합·호가제외수량·최소호가스프레드 %)
+    # 손절률(%, 11-25 — 옛 자동청산 체크 자리)·윗줄 손절가율(%). 11-17 호가 필터 줄(5호가합·
+    # 호가제외수량·최소호가스프레드 %)
     body3 = settings_payload(Underlying.SAMSUNG, "08:00:00", "0.5", "5",
-                             entries=[("1.2", "100", "0.9", "0.5", True)], exits=[],
+                             entries=[("1.2", "100", "0.9", "0.5", "1.0")], exits=[],
                              hl_base_hms=" 07:58:00 ", range_limit="2.5",
-                             sum5_qty="1,000", exclude_qty="30", min_spread="0.3")
+                             sum5_qty="1,000", exclude_qty="30", min_spread="0.3",
+                             stop_price_rate="1.5")
     assert body3["hl_base_hms"] == "07:58:00" and body3["range_limit"] == 0.025
     assert body3["entries"][0]["target_profit"] == 0.005
-    assert body3["entries"][0]["auto_exit"] is True
+    assert body3["entries"][0]["stop_rate"] == 0.01 and "auto_exit" not in body3["entries"][0]
+    assert body3["stop_price_rate"] == 0.015
+    # 손절률·손절가율도 양수만 — 0·빈칸은 없음
+    assert tiers_payload([("1.2", "100", "0.9", "0.5", "0")])[0]["stop_rate"] is None
+    assert tiers_payload([("1.2", "100", "0.9", "0.5", "")])[0]["stop_rate"] is None
+    assert settings_payload(Underlying.SAMSUNG, "", "", "", [], [],
+                            stop_price_rate="0")["stop_price_rate"] is None
     assert (body3["sum5_qty"], body3["exclude_qty"], body3["min_spread"]) == (1000, 30, 0.003)
     # 필터 수량 칸은 0과 빈칸이 다르다 — 0은 0으로 보내고 "0"으로 되돌린다(호가제외수량 0 = 제외
     # 없음)
@@ -66,12 +76,32 @@ def test_settings_payload_from_inputs() -> None:
     assert opt_qty_of(" 1,000 ") == 1000.0 and opt_qty_of("x") is None
     assert opt_qty_text(0.0) == "0" and opt_qty_text(None) == "" and opt_qty_text(1000.0) == "1000"
     # 목표수익률은 양수만(사용자 2026-11-17) — 0은 없음
-    assert tiers_payload([("1.2", "100", "0.9", "0", True)])[0]["target_profit"] is None
+    assert tiers_payload([("1.2", "100", "0.9", "0", "1")])[0]["target_profit"] is None
     assert tiers_payload([("1,2", "1,000", "0.9")])[0]["qty"] == 1000
     # 수량 소수(사용자 2026-10-21 — HL 주문) — 칸 글은 뒤 0 없이
     assert tiers_payload([("1.2", "0.5", "0.9")])[0]["qty"] == 0.5
     assert qty_text(100.0) == "100" and qty_text(0.5) == "0.5" and qty_text(1.25) == "1.25"
     assert qty_text(0) == "" and qty_text(None) == ""
+
+
+def test_missing_rates_text_blocks_run_with_a_dialog() -> None:
+    # 사용자 2026-11-25 "목수율, 손절율 빈칸이면 사용자 알림 주고 실행 X" — 완전한 단만 본다
+    rows = [("1.2", "100", "0.9", "", ""), ("1.0", "100", "0.7", "0.2", ""),
+            ("0.8", "", "0.5", "", "")]                            # 3단은 수량이 비어 무효
+    assert missing_rates_text(rows, "진입") == "진입1 목수률·손절률, 진입2 손절률을 입력하세요."
+    assert missing_rates_text([("-0.4", "10", "-0.2", "0", "1")], "청산") == (
+        "청산1 목수률을 입력하세요.")                               # 0도 빈칸
+    assert missing_rates_text([("1.2", "100", "0.9")], "진입") == (
+        "진입1 목수률·손절률을 입력하세요.")
+    ok = [("1.2", "100", "0.9", "0.2", "1.0"), ("", "", "", "", "")]
+    assert missing_rates_text(ok, "진입") is None
+    # 윗줄 손절가율도 빈칸(0 포함)이면 같이 알린다(사용자 같은 날) — 완전한 단이 있을 때만
+    assert missing_rates_text(ok, "진입", "") == "손절가율을 입력하세요."
+    assert missing_rates_text(ok, "진입", "0") == "손절가율을 입력하세요."
+    assert missing_rates_text(ok, "진입", "1.2") is None
+    assert missing_rates_text(rows, "진입", " ") == (
+        "진입1 목수률·손절률, 진입2 손절률, 손절가율을 입력하세요.")
+    assert missing_rates_text([("", "", "", "", "")], "진입", "") is None
 
 
 def test_result_and_status_text() -> None:
@@ -84,6 +114,9 @@ def test_result_and_status_text() -> None:
     # 자동청산 주문(§4a, 2026-10-29)은 "진입1청산"; HL 기준가 글(§4b-5)
     assert results_summary([{"block": "entry", "index": 0, "auto": True, "order_id": "124",
                              "qty": 100, "price": 1294.4}]) == "진입1청산 #124 100@1294.4"
+    # 손절 주문(§4c, 2026-11-25)은 "진입1손절"
+    assert results_summary([{"block": "entry", "index": 0, "stop": True, "order_id": "125",
+                             "qty": 60, "price": 1320.1}]) == "진입1손절 #125 60@1320.1"
     assert base_text({}) == "HL기준 -"
     assert base_text({"hl_base": 1332.5, "sell_limit": 1292.525, "buy_limit": 1372.475}) == (
         "HL기준 1,332.5 ↓1,292.5 ↑1,372.5")
@@ -136,7 +169,7 @@ def test_top_row_locks_all_but_underlying_while_running() -> None:
     # 종목 콤보 제외(hl_base·range는 10-29 추가 칸, sum5·excl·min_sprd는 11-17 호가 필터 줄).
     # 호가단위는 10-30부터 글자뿐이라 잠글 게 없다
     assert set(locked) == {"apply", "ref", "open", "start", "end", "hl_base", "range",
-                           "sum5", "excl", "min_sprd"}
+                           "stop_px", "sum5", "excl", "min_sprd"}  # stop_px = 11-25 손절가율
     assert all(v == "disabled" for v in locked.values())
     free = top_states(False)
     assert all(free[k] == "normal" for k in ("apply", "ref", "open", "start", "end",

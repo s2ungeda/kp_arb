@@ -446,6 +446,22 @@ def test_taker_orders_and_tx_fills() -> None:
     assert [(o.index, o.user, o.txh, o.buy, o.tif, o.p, o.sz, o.px) for o in got] == [
         (0, "0xaa", "0xh1", True, "Ioc", 12862, 4.5, 804.5),
         (3, "0xdd", "0xh4", False, "Gtc", None, 2.0, 803.0)]
+    # 정정(modify·batchModify)으로 바뀐 IOC·GTC 주문도 넣는다(호가에 닿으면 체결) — ALO 정정은 제외
+    def order(buy: bool, px: str, tif: str, asset: int = 110022) -> dict[str, Any]:
+        return {"a": asset, "b": buy, "p": px, "s": "2", "t": {"limit": {"tif": tif}}}
+
+    mods = [
+        {"user": "0xF1", "hash": "0xm1", "action": {
+            "type": "modify", "oid": 1, "order": order(True, "805", "Gtc")}},
+        {"user": "0xf2", "hash": "0xm2", "action": {"type": "batchModify", "modifies": [
+            {"oid": 2, "order": order(False, "803", "Alo")},
+            {"oid": 3, "order": order(False, "802", "Ioc")},
+            {"oid": 4, "order": order(True, "1", "Gtc", asset=7)}]}},
+        {"user": "0xf3", "hash": "0xm3", "action": {"type": "modify", "oid": 5}},  # 주문 없음
+    ]
+    assert [(o.index, o.user, o.txh, o.buy, o.tif, o.px) for o in taker_orders(mods, {110022})] == [
+        (0, "0xf1", "0xm1", True, "Gtc(정정)", 805.0),
+        (1, "0xf2", "0xm2", False, "Ioc(정정)", 802.0)]
     # 한 주소의 체결 조각 → 그 종목만 tx 해시별(최저·최고·평균)
     fills = [_fill("0xh1", "805.1", "1"), _fill("0xh1", "805.4", "3"),
              _fill("0xh1", "999", "9", coin="xyz:SMSN"), _fill("0xzz", "1", "1")]
@@ -458,6 +474,7 @@ def test_taker_orders_and_tx_fills() -> None:
 def test_format_path_row_summary_flow_and_heights() -> None:
     from kp_arb.hl_block_fees import (
         PathRow,
+        format_path_block,
         format_path_flow,
         format_path_row,
         format_path_summary,
@@ -489,6 +506,19 @@ def test_format_path_row_summary_flow_and_heights() -> None:
     assert " 나 " in line and "Gtc → 체결 30 @ 805.61~805.9" in line and "일부" not in line
     assert format_path_row(rows[4]).endswith(
         "매도 2 지정 803 Ioc → 체결 2 @ 803.2 (평균 803.200, 1조각)")
+    # 블록 한 개의 줄들: 체결된 주문·내 주문만 한 줄씩, 체결 없는 주문·조회 실패는 건수만
+    assert format_path_block(rows) == [
+        format_path_row(rows[1]), format_path_row(rows[3]), format_path_row(rows[4]),
+        "(체결 없는 주문 1건 생략 — 주소 1개, 매수 지정 804.5)",
+        "(체결 조회 실패 1건 — 주소 1개)"]
+    assert format_path_block(rows, show_all=True) == [format_path_row(r) for r in rows]
+    mine_empty: PathRow = (orders[3], None, True, False)       # 내 주문은 체결이 없어도 보인다
+    two_sided: list[PathRow] = [(orders[0], None, False, False), (orders[0], None, False, False),
+                                (orders[4], None, False, False), mine_empty]
+    assert format_path_block(two_sided) == [
+        format_path_row(mine_empty),
+        "(체결 없는 주문 3건 생략 — 주소 2개, 매수 지정 804.5, 매도 지정 803)"]
+    assert format_path_block([]) == []
     # 내 방향(매수) 요약: 내 앞 같은 방향 3건 중 체결 1건, 조회 실패 1건. 반대 방향은 세지 않는다
     assert format_path_summary(rows) == [
         "매수: 내 앞 같은 방향 주문 3건 — 그중 체결 1건(수량 합 5, 가격 805.1~805.3), "
@@ -542,8 +572,15 @@ def test_fill_path_lines_covers_neighbor_blocks(monkeypatch: Any) -> None:
     assert "블록 100 " in text and "블록 102 " in text and "블록 103" not in text
     assert "블록 101 " in text and "xyz:SKHX ← 내 주문 블록 ==" in text
     assert "매수 5 지정 804 Ioc → 체결 5 @ 804 (평균 804.000, 1조각)" in text      # 앞 블록
-    assert "매수 4 지정 804.5 Ioc → 체결 없음" in text
-    assert "매수 3 지정 804.4 Ioc → 체결 조회 실패" in text
+    # 체결 없는 주문·조회 못 한 주문은 한 줄씩 늘어놓지 않고 건수만
+    assert "→ 체결 없음" not in text and "→ 체결 조회 실패" not in text
+    assert "(체결 없는 주문 1건 생략 — 주소 1개, 매수 지정 804.5)" in text
+    assert "(체결 조회 실패 1건 — 주소 1개)" in text
+    # --all(show_all)이면 주문마다 한 줄
+    full = "\n".join(tool.fill_path_lines(blocks, [101], me, {110022: "xyz:SKHX"}, around=1,
+                                          show_all=True))
+    assert "매수 4 지정 804.5 Ioc → 체결 없음" in full
+    assert "매수 3 지정 804.4 Ioc → 체결 조회 실패" in full
     assert "(이 종목의 IOC·GTC 주문 없음)" in text                                  # 뒤 블록
     assert "매수: 내 앞 같은 방향 주문 2건 — 체결된 것 없음, 조회 실패 1건 / 내 체결 805.61" in text
     assert "매수 체결: " in text and " 804(5) → " in text and "805.61(30)?" in text

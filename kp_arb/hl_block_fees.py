@@ -335,15 +335,32 @@ class TakerOrder:
     px: float           # 지정가
 
 
+def _action_orders(action: dict[str, Any]) -> tuple[list[Any], bool]:
+    """거래 하나에 든 주문들과 정정 여부. 새 주문(order) = orders, 정정 = modify의 order 하나 또는
+    batchModify의 modifies[].order(공식 문서 exchange-endpoint 모양). 그 밖의 거래는 빈 목록."""
+    kind = action.get("type")
+    if kind == "order":
+        return list(action.get("orders") or []), False
+    if kind == "modify":
+        return [action.get("order")], True
+    if kind == "batchModify":
+        mods = action.get("modifies") or []
+        return [m.get("order") for m in mods if isinstance(m, dict)], True
+    return [], False
+
+
 def taker_orders(txs: list[dict[str, Any]], assets: set[int]) -> list[TakerOrder]:
-    """블록 tx 목록 → assets 종목의 IOC·GTC·FrontendMarket 주문들(블록 안 순서, 순수)."""
+    """블록 tx 목록 → assets 종목의 IOC·GTC·FrontendMarket 주문들(블록 안 순서, 순수).
+    정정(modify·batchModify)으로 바뀐 주문도 넣는다 — 정정한 값이 상대 호가에 닿으면 체결된다.
+    정정은 종류 뒤에 "(정정)"을 붙인다."""
     out: list[TakerOrder] = []
     for i, tx in enumerate(txs):
         action = tx.get("action") or {}
-        if action.get("type") != "order":
-            continue
+        orders, modified = _action_orders(action)
         p = priority_of(action)
-        for o in action.get("orders") or []:
+        for o in orders:
+            if not isinstance(o, dict):
+                continue
             a = o.get("a")
             tif = tif_of(o)
             if not isinstance(a, int) or a not in assets or tif not in TAKER_TIFS:
@@ -353,7 +370,8 @@ def taker_orders(txs: list[dict[str, Any]], assets: set[int]) -> list[TakerOrder
             except (TypeError, ValueError):
                 continue
             out.append(TakerOrder(i, str(tx.get("user", "")).lower(), str(tx.get("hash", "")),
-                                  a, bool(o.get("b")), tif, p, sz, px))
+                                  a, bool(o.get("b")), tif + ("(정정)" if modified else ""),
+                                  p, sz, px))
     return out
 
 
@@ -389,6 +407,27 @@ def format_path_row(row: PathRow) -> str:
                   f"{part})")
     return (f"{o.index:5d} {_pad(who, 11)} {'매수' if o.buy else '매도'} {o.sz:g} 지정 {o.px:g} "
             f"{o.tif}{fee} → {result}")
+
+
+def format_path_block(rows: list[PathRow], show_all: bool = False) -> list[str]:
+    """한 블록의 체결 순서 줄들(순수) — 체결된 주문과 내 주문만 한 줄씩, 체결 없는 주문·조회 못 한
+    주문은 건수만 한 줄로 묶는다(사용자 2026-11-24 "체결만 뽑아달라"). show_all이면 주문마다
+    한 줄."""
+    if show_all:
+        return [format_path_row(r) for r in rows]
+    lines = [format_path_row(r) for r in rows if r[2] or r[1] is not None]
+    empty = [r[0] for r in rows if not r[2] and r[1] is None and not r[3]]
+    failed = [r[0] for r in rows if not r[2] and r[1] is None and r[3]]
+    if empty:
+        text = f"(체결 없는 주문 {len(empty)}건 생략 — 주소 {len({o.user for o in empty})}개"
+        for buy in (True, False):
+            px = [o.px for o in empty if o.buy == buy]
+            if px:
+                text += f", {'매수' if buy else '매도'} 지정 {_rng(min(px), max(px))}"
+        lines.append(text + ")")
+    if failed:
+        lines.append(f"(체결 조회 실패 {len(failed)}건 — 주소 {len({o.user for o in failed})}개)")
+    return lines
 
 
 def path_heights(my_heights: list[int], have: set[int], around: int) -> list[int]:

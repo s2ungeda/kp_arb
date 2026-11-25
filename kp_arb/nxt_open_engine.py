@@ -34,6 +34,7 @@ from .nxt_open import (
     day_over,
     disparity,
     filter_quote,
+    floor_qty,
     hl_current,
     judge,
     level_price,
@@ -42,6 +43,8 @@ from .nxt_open import (
     range_block,
     range_limits,
     remaining_tiers,
+    stop_price,
+    stop_triggered,
     t0_verdict,
     window_state,
 )
@@ -57,6 +60,7 @@ class _System(Protocol):
     usdkrw_spot_src: str | None
 
     async def place_many(self, intents: Any, cloids: Any = None) -> Any: ...
+    async def cancel(self, order_id: str, account: Any = None, venue: Any = None) -> None: ...
     def new_hl_cloid(self) -> str | None: ...
 
 
@@ -73,6 +77,11 @@ class TierResult:
     error: str | None = None
     auto: bool = False                # 자동청산 주문(§4a) — 상태줄 "진입1청산 …"
     auto_target: float | None = None  # 전략주문이면 그 단에 걸어 둔 목표수익률(없으면 None)
+    stop: bool = False                # 손절 주문(§4c) — 상태줄 "진입1손절 …"
+    stop_rate: float | None = None    # 전략주문이면 그 단의 손절률(없으면 None)
+    # 주문이 아닌 알림 한 줄(손절을 못 낸 사유·취소 실패 등) — 발주 결과와 같은 길로 상태줄 이력에
+    # 남긴다(발주한 날은 상태줄이 비고(note)를 안 보여 준다 — 검토 2026-11-25 지적 5)
+    info: str | None = None
 
 
 # 등록 전 체결 보관함 크기 — HL 테이커 즉시 체결은 통보가 발주 응답보다 먼저 올 수 있다(§4a-3)
@@ -105,7 +114,10 @@ class DayState:
     exit_disp: float | None = None
     note: str = ""                    # 마지막 판정 설명(미충족 사유 등)
     over_seen: bool = False           # 오늘 기회 끝남을 한 번 처리함(실행 자동 끔은 하루 한 번)
-    auto_exits: dict[str, AutoExit] = field(default_factory=dict)  # 주문번호 → 자동청산 대기(§4a)
+    # 전략주문 번호 → 그 단의 추적 기록(자동청산 §4a·손절 §4c). 익절 주문을 낸 뒤에도 남는다
+    auto_exits: dict[str, AutoExit] = field(default_factory=dict)
+    tp_orders: dict[str, str] = field(default_factory=dict)  # 익절 주문번호 → 전략주문 번호(B 집계)
+    stop_noted: dict[str, str] = field(default_factory=dict)  # 손절을 못 낸 사유(같은 글은 한 번)
     hl_base: float | None = None      # §4b HL 기준가(HL기준시간의 HL 현재가) — 하루 한 번
     hl_base_wall: float | None = None
     # 금지 사유를 남긴 단 → 그 사유(같은 사유는 한 번, 사유가 바뀌면 다시 남긴다)
@@ -128,7 +140,7 @@ class NxtOpenEngine:
         # 등록 전 체결(§4a-3): 주문번호 → [(체결번호, 수량, 체결가)] — 발주 응답보다 먼저 온 통보
         self._early_fills: dict[str, list[tuple[str, float, float]]] = {}
         for name, handler in (("on_quote", self._on_quote), ("on_fx", self._on_fx),
-                              ("on_fill", self._on_fill)):
+                              ("on_fill", self._on_fill), ("on_trade", self._on_trade)):
             hooks = getattr(system, name, None)
             if hooks is not None:
                 hooks.append(handler)
@@ -179,7 +191,14 @@ class NxtOpenEngine:
                               "되돌려 다시 켤 수 있게 함", u.value, _hms(d.fired_wall))
         else:
             self._log.info("[NXT개장] %s 개장 시각 변경 → 오늘 상태 초기화", u.value)
-        self._days[u] = DayState(day=d.day)
+        # 이미 나간 주문의 추적 기록(익절 대기·손절 감시 §4c-7 "그날 동안")은 들고 간다 — 지우면
+        # 살아 있는 포지션의 손절이 조용히 끝난다(검토 2026-11-25 지적 6)
+        new = DayState(day=d.day)
+        new.auto_exits, new.tp_orders, new.stop_noted = d.auto_exits, d.tp_orders, d.stop_noted
+        if new.auto_exits:
+            self._log.info("[NXT개장] %s 나간 주문 %d건의 익절·손절 감시는 이어 간다", u.value,
+                           len(new.auto_exits))
+        self._days[u] = new
 
     def _is_over(self, d: DayState, st: NxtOpenSettings) -> bool:
         window = window_state(self._clock(), d.t0, st.start_s, st.end_s)
@@ -265,6 +284,12 @@ class NxtOpenEngine:
         for u in Underlying:
             self._evaluate(u)
 
+    def _on_trade(self, tick: Any) -> None:
+        """HL 체결(현재가)이 바뀔 때도 손절 조건(§4c)을 본다 — HL 현재가 = 마지막 체결가."""
+        if getattr(tick, "instrument", None) is Instrument.HL_PERP:
+            u = tick.underlying
+            self._check_stops(u, self._day(u))
+
     # --- 계산·판정 ---
 
     def _compute(self, u: Underlying, d: DayState) -> None:
@@ -330,6 +355,7 @@ class NxtOpenEngine:
         """시세 하나가 올 때마다 — src는 깨운 시세("NXT"/"HL"/"환율", 임시 진단 로그용)."""
         d = self._day(u)
         self._compute(u, d)
+        self._check_stops(u, d)  # 손절(§4c)은 창·실행과 무관하게 그 단이 끝날 때까지 본다
         st = self.settings(u)
         self._auto_off(u, d, st)
         if not (st.run_entry or st.run_exit):
@@ -393,8 +419,9 @@ class NxtOpenEngine:
             if px is None:
                 res.error = "주문가 계산 불가(S·환율 없음)"
                 continue
-            # 자동청산(§4a-2, 2026-11-17): 가격은 전량 체결 뒤 체결평균가로 — 여기선 목표수익률만
-            res.auto_target = p.target_profit
+            # 자동청산(§4a-2, 2026-11-17): 가격은 전량 체결 뒤 체결평균가로 — 여기선 목표수익률만.
+            # 손절률(§4c)도 같이 걸어 둔다
+            res.auto_target, res.stop_rate = p.target_profit, p.stop_rate
             tag = f"{'진입' if p.block == 'entry' else '청산'}{p.index + 1}"
             intents.append(OrderIntent(
                 venue=Venue.HYPERLIQUID, underlying=u, instrument=Instrument.HL_PERP,
@@ -439,30 +466,36 @@ class NxtOpenEngine:
             self._log.info("[NXT개장] %s %s%d %s %s @ %s → %s", u.value,
                            "진입" if r.block == "entry" else "청산", r.index + 1, r.side,
                            r.qty, r.price, r.order_id or f"실패 {r.error}")
-            if r.order_id and r.auto_target is not None:
+            if r.order_id and (r.auto_target is not None or r.stop_rate is not None):
                 self._arm_auto_exit(u, d, r)
         self._auto_off(u, d, self.settings(u))  # 발주했으니 오늘은 끝 — 실행 끔
 
-    # --- 자동청산(§4a, 사용자 2026-10-29) ---
+    # --- 자동청산(§4a, 사용자 2026-10-29)·손절(§4c, 사용자 2026-11-25) ---
 
     def _arm_auto_exit(self, u: Underlying, d: DayState, r: TierResult) -> None:
-        """전략주문 주문번호에 자동청산 대기를 걸고, 등록 전에 온 체결이 있으면 합친다."""
+        """전략주문 주문번호에 추적 기록(자동청산 대기·손절 감시)을 걸고, 등록 전에 온 체결이
+        있으면 합친다."""
         oid = str(r.order_id)
         ae = AutoExit(order_id=oid, block=r.block, index=r.index, side=opposite(Side(r.side)),
-                      qty=float(r.qty), target_profit=float(r.auto_target or 0.0))
+                      qty=float(r.qty), target_profit=float(r.auto_target or 0.0),
+                      stop_rate=r.stop_rate, stop_price_rate=self.settings(u).stop_price_rate)
         d.auto_exits[oid] = ae
-        self._log.info("[NXT개장] %s %s 자동청산 대기 #%s — 전량 체결되면 %s %s @ 평균가 %s%g%%",
+        self._log.info("[NXT개장] %s %s 자동청산 대기 #%s — 전량 체결되면 %s %s @ 평균가 %s%g%%"
+                       " / 손절률 %s",
                        u.value, _tier_name(r.block, r.index), oid, ae.side.value, ae.qty,
-                       "-" if ae.side is Side.BUY else "+", ae.target_profit * 100)
+                       "-" if ae.side is Side.BUY else "+", ae.target_profit * 100,
+                       f"{ae.stop_rate * 100:g}%" if ae.stop_rate is not None else "없음")
         done = False
         for fid, qty, price in self._early_fills.pop(oid, []):
             done = ae.add_fill(fid, qty, price) or done
         if done:
             self._fire_auto_exit(u, d, oid)
+        self._check_stops(u, d)
 
     def _on_fill(self, fill: Any) -> None:
-        """체결 통보 — 자동청산 대기 중인 주문이면 누적, 전량이면 자동청산 발주. 아직 등록 안 된
-        주문번호면 잠시 보관(HL 즉시 체결은 통보가 발주 응답보다 먼저 온다).
+        """체결 통보 — 추적 중인 전략주문이면 누적(A), 전량이면 자동청산 발주. 익절 주문의 체결이면
+        B에 누적(§4c). 아직 등록 안 된 주문번호면 잠시 보관(HL 즉시 체결은 통보가 발주 응답보다
+        먼저 온다).
         같은 훅으로 LS 주식·선물 체결도 오고 LS 주문번호는 HL oid와 겹칠 수 있다(L12) — 주문 키는
         (거래소, 계좌, 번호)(결정 92)이고 이 엔진 주문은 전부 (HL, None, oid)라 HL 통보만 본다."""
         if getattr(fill, "venue", None) is not Venue.HYPERLIQUID:
@@ -475,21 +508,143 @@ class NxtOpenEngine:
         price = float(getattr(fill, "price", 0.0) or 0.0)
         for u, d in self._days.items():
             ae = d.auto_exits.get(oid)
-            if ae is None:
-                continue
-            if ae.add_fill(fid, qty, price):
-                self._fire_auto_exit(u, d, oid)
-            return
+            if ae is not None:
+                if ae.add_fill(fid, qty, price):
+                    self._fire_auto_exit(u, d, oid)
+                self._check_stops(u, d)
+                # 손절이 나간 뒤 전략주문이 더 체결됐다(취소보다 체결이 빨랐거나 취소 실패) — 그
+                # 수량은 익절도 손절도 없다. 주문은 더 내지 않고 알리기만 한다(§4c-6 [OPEN])
+                left = ae.open_qty() - ae.stop_qty
+                if ae.stopped and ae.stop_qty > 0 and left > 1e-9:
+                    self._stop_info(u, d, ae, f"뒤 추가 체결 — 주문 없는 수량 {left:g}(직접 정리)")
+                return
+            owner = d.auto_exits.get(d.tp_orders.get(oid, ""))
+            if owner is not None:  # 익절 주문의 체결 — B
+                owner.add_tp_fill(fid, qty)
+                return
         kept = self._early_fills.setdefault(oid, [])
         kept.append((fid, qty, price))
         while len(self._early_fills) > EARLY_FILLS_KEEP:  # 오래된 주문번호부터 버림
             self._early_fills.pop(next(iter(self._early_fills)))
 
     def _fire_auto_exit(self, u: Underlying, d: DayState, oid: str) -> None:
-        ae = d.auto_exits.pop(oid, None)
-        if ae is None:
+        """전량 체결 → 익절 주문 한 번. 손절이 이미 나간 단은 내지 않는다(§4c-6). 기록은 손절
+        감시를 위해 남긴다."""
+        ae = d.auto_exits.get(oid)
+        if ae is None or ae.tp_sent or ae.stopped:
+            return
+        ae.tp_sent = True
+        if ae.target_profit <= 0:  # 목수률 없는 단(실행 가드가 막지만 방어) — 익절 없이 손절만 본다
             return
         self._spawn(self._place_auto_exit(u, d, ae))
+
+    def _check_stops(self, u: Underlying, d: DayState) -> None:
+        """손절 조건(§4c-4)을 단마다 — C = A − B > 0 이고 HL 현재가가 체결평균가에서 손절률만큼
+        불리하면 손절 주문을 한 번 낸다. 손절가율이 없거나 범위제한(§4b)에 걸리면 이번엔 안 내고
+        (한 번으로 치지 않음) 사유를 한 번만 남긴다."""
+        if not d.auto_exits:
+            return
+        hl_now = self._hl_now(u)
+        info = self._system.instruments.get((u, Instrument.HL_PERP))
+        sz_dec = getattr(info, "sz_decimals", None) if info is not None else None
+        for ae in d.auto_exits.values():
+            if ae.stop_rate is None or ae.stopped:
+                continue
+            qty = floor_qty(ae.open_qty(), sz_dec)
+            avg = ae.avg_price()
+            if qty <= 0 or avg is None or not stop_triggered(ae.side, avg, ae.stop_rate, hl_now):
+                continue
+            # 손절가율은 발주 때 잡아 둔 값(손절률과 같은 시점) — 그때 없었으면 지금 설정값
+            rate = (ae.stop_price_rate if ae.stop_price_rate is not None
+                    else self.settings(u).stop_price_rate)
+            why = "손절가율 없음" if rate is None else self._blocked(u, d, ae.side)
+            if why is not None:
+                if d.stop_noted.get(ae.order_id) != why:
+                    d.stop_noted[ae.order_id] = why
+                    self._stop_info(u, d, ae, f"안 냄 — {why}")
+                continue
+            assert rate is not None
+            ae.stopped, ae.stop_qty = True, qty  # 단마다 한 번 — 보내기 전에 잠근다(L11)
+            self._spawn(self._place_stop(u, d, ae, qty, avg, rate, hl_now))
+
+    def _stop_info(self, u: Underlying, d: DayState, ae: AutoExit, text: str) -> None:
+        """손절 알림 한 줄(못 낸 사유·취소 실패·손절 뒤 추가 체결) — 로그와 상태줄 이력에. 발주한
+        날은 상태줄이 비고를 안 보여 주므로 발주 결과 목록에 알림 줄로 넣는다."""
+        d.note = f"{_tier_name(ae.block, ae.index)}손절 {text}"
+        d.results.append(TierResult(ae.block, ae.index, ae.side.value, 0.0, 0.0, stop=True,
+                                    info=text))
+        d.fired, d.fired_wall = True, self._wall()
+        self._log.warning("[NXT개장] %s %s(#%s 체결 %g 평균 %s 익절 체결 %g)", u.value, d.note,
+                          ae.order_id, ae.filled, ae.avg_price(), ae.tp_filled)
+
+    async def _place_stop(self, u: Underlying, d: DayState, ae: AutoExit, qty: float,
+                          avg: float, rate: float, hl_now: float | None) -> None:
+        """손절 주문(§4c-5·6·13): 수량 C를 체결평균가 × (1 ± (손절률 + 손절가율))에 GTC 지정가(IOC
+        제외). 발주가
+        성공하면 곧바로 익절 주문과 전략주문의 남은 미체결을 취소한다(사용자 2026-11-25 답 3·4)."""
+        name = _tier_name(ae.block, ae.index)
+        info = self._system.instruments.get((u, Instrument.HL_PERP))
+        sz_dec = getattr(info, "sz_decimals", None) if info is not None else None
+        price = stop_price(avg, ae.stop_rate or 0.0, rate, ae.side, sz_dec)
+        res = TierResult(ae.block, ae.index, ae.side.value, qty, price or 0.0, stop=True)
+
+        def record() -> None:  # 결과는 응답(또는 실패)이 정해진 뒤에 — 화면이 빈 결과를 안 본다
+            d.results.append(res)
+            d.fired, d.fired_wall = True, self._wall()
+
+        if price is None:
+            res.error = f"손절가 계산 불가(평균 {avg:.4f} 손절가율 {rate:g})"
+            record()
+            self._log.error("[NXT개장] %s %s손절 안 냄 — %s", u.value, name, res.error)
+            return
+        intent = OrderIntent(venue=Venue.HYPERLIQUID, underlying=u, instrument=Instrument.HL_PERP,
+                             side=ae.side, qty=qty, order_type=OrderType.LIMIT, price=price,
+                             source=SOURCE, tag=f"{name}손절", priority_exempt=True)
+        self._log.warning("[NXT개장] %s %s손절 발주 — #%s 체결 %g(평균 %.4f) 익절 체결 %g → %s %g"
+                          " @ %s(HL 현재가 %s, 손절률 %g%% 손절가율 %g%%)", u.value, name,
+                          ae.order_id, ae.filled, avg, ae.tp_filled, ae.side.value, qty, price,
+                          hl_now, (ae.stop_rate or 0.0) * 100, rate * 100)
+        try:
+            outs = await self._system.place_many([intent], [self._system.new_hl_cloid()])
+        except Exception as exc:  # noqa: BLE001 - 실패는 기록만(재전송 없음, CLAUDE.md §7 L11)
+            res.error = f"{type(exc).__name__}: {exc}"
+            record()
+            self._log.error("[NXT개장] %s %s손절 발주 실패(결과 모름일 수 있음 — 다시 안 보냄): %s",
+                            u.value, name, exc)
+            return
+        out = outs[0] if outs else None
+        res.order_id = getattr(out, "order_id", None)
+        res.error = getattr(out, "error", None)
+        record()
+        self._log.warning("[NXT개장] %s %s손절 %s %g @ %s → %s", u.value, name, ae.side.value,
+                          qty, price, res.order_id or f"실패 {res.error}")
+        if not res.order_id:
+            return  # 손절이 안 나갔으면 익절 주문은 그대로 둔다(§4c-6)
+        ae.stop_order_id = str(res.order_id)  # 접수됨 — 이제부터 익절 주문을 취소해도 된다
+        await self._cancel_tp(u, d, ae)
+        if ae.filled < ae.qty - 1e-9:
+            await self._cancel_after_stop(u, d, ae, "전략주문 미체결", ae.order_id)
+
+    async def _cancel_tp(self, u: Underlying, d: DayState, ae: AutoExit) -> None:
+        """손절이 접수된 단의 익절 주문 취소 — 한 번만(손절 응답과 익절 응답 어느 쪽이 늦게 오든
+        늦은 쪽이 부른다). 익절 주문번호를 아직 모르면 아무것도 안 한다."""
+        if not ae.stop_order_id or not ae.tp_order_id or ae.tp_cancel_sent:
+            return
+        ae.tp_cancel_sent = True
+        await self._cancel_after_stop(u, d, ae, "익절 주문", ae.tp_order_id)
+
+    async def _cancel_after_stop(self, u: Underlying, d: DayState, ae: AutoExit, label: str,
+                                 oid: str) -> None:
+        """손절 뒤 취소 한 건 — 실패는 로그·상태줄에만(다시 보내지 않는다, L11)."""
+        try:
+            await self._system.cancel(oid, None, Venue.HYPERLIQUID)
+        except Exception as exc:  # noqa: BLE001 - 취소 실패·결과 모름은 기록만
+            self._stop_info(u, d, ae, f"뒤 {label} #{oid} 취소 실패")
+            self._log.error("[NXT개장] %s %s #%s 취소 실패 — %s: %s(직접 확인 필요)", u.value,
+                            label, oid, type(exc).__name__, exc)
+            return
+        self._log.info("[NXT개장] %s %s손절 뒤 %s #%s 취소 요청", u.value,
+                       _tier_name(ae.block, ae.index), label, oid)
 
     def _spawn(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -541,6 +696,17 @@ class NxtOpenEngine:
         d.fired, d.fired_wall = True, self._wall()
         self._log.info("[NXT개장] %s %s청산 %s %s @ %s → %s", u.value, name, ae.side.value, ae.qty,
                        price, res.order_id or f"실패 {res.error}")
+        if not res.order_id:
+            return
+        # 익절 주문번호를 걸어 둔다 — 그 체결이 B(§4c-3). 응답보다 먼저 온 체결이 있으면 합친다
+        tp_oid = str(res.order_id)
+        ae.tp_order_id = tp_oid
+        d.tp_orders[tp_oid] = ae.order_id
+        for fid, qty, _px in self._early_fills.pop(tp_oid, []):
+            ae.add_tp_fill(fid, qty)
+        # 익절 발주가 오가는 사이 손절이 **접수됐으면** 방금 걸린 익절 주문을 취소한다. 손절이 아직
+        # 오가는 중이면 손절 응답 쪽이 취소하고, 손절이 거부됐으면 익절 주문은 남긴다(§4c-6)
+        await self._cancel_tp(u, d, ae)
 
     # --- 화면 ---
 
@@ -573,7 +739,15 @@ class NxtOpenEngine:
                 "auto_pending": [{"order_id": a.order_id, "tag": _tier_name(a.block, a.index),
                                   "side": a.side.value, "qty": a.qty, "filled": a.filled,
                                   "avg": a.avg_price(), "target_profit": a.target_profit}
-                                 for a in d.auto_exits.values()],
+                                 for a in d.auto_exits.values()
+                                 if not a.tp_sent and not a.stopped],
+                # 단별 추적(§4c) — A(전략주문 체결)·B(익절 체결)·C(= A − B)·평균가·손절 여부
+                "positions": [{"order_id": a.order_id, "tag": _tier_name(a.block, a.index),
+                               "side": a.side.value, "qty": a.qty, "filled": a.filled,
+                               "tp_order_id": a.tp_order_id, "tp_filled": a.tp_filled,
+                               "open": a.open_qty(), "avg": a.avg_price(),
+                               "stop_rate": a.stop_rate, "stopped": a.stopped}
+                              for a in d.auto_exits.values()],
                 # 리스크 방지(§4b) — 기준가·한도·지금 HL 현재가
                 "hl_base": d.hl_base,
                 "hl_base_at": _hms(d.hl_base_wall) if d.hl_base_wall else None,

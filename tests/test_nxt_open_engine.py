@@ -9,9 +9,10 @@ from kp_arb.core_server import _nxt_open_command
 from kp_arb.domain.enums import Account, Instrument, Side, Underlying, Venue
 from kp_arb.domain.models import InstrumentInfo, OrderIntent, Quote
 from kp_arb.gateways.base import PlaceResult
-from kp_arb.gateways.ls_ws import Fill
+from kp_arb.gateways.ls_ws import Fill, TradeTick
 from kp_arb.nxt_open import NxtOpenScreen, Tier
 from kp_arb.nxt_open_engine import NxtOpenEngine
+from kp_arb.nxt_open_screen import results_summary
 from kp_arb.strategy_core import CoreState
 
 U = Underlying.SK_HYNIX
@@ -36,6 +37,11 @@ class FakeSystem:
         self.usdkrw_spot: float | None = 1338.4
         self.usdkrw_spot_src: str | None = "하나고시"
         self.placed: list[list[OrderIntent]] = []
+        self.canceled: list[tuple[str, Any, Any]] = []   # 취소 요청(주문번호, 계좌, 거래소)
+        self.cancel_fail: set[str] = set()               # 이 주문번호의 취소는 실패(예외)
+        self.place_fail: set[str] = set()                # 이 꼬리표의 발주는 거부(주문번호 없음)
+        self.hold: dict[str, asyncio.Event] = {}         # 이 꼬리표의 발주 응답은 신호 뒤에
+        self.place_raise: set[str] = set()               # 이 꼬리표의 발주는 예외(결과 모름)
         self._n = 0
 
     def new_hl_cloid(self) -> str | None:
@@ -45,14 +51,26 @@ class FakeSystem:
     async def place_many(self, intents: Any, cloids: Any = None) -> list[PlaceResult]:
         self.placed.append(list(intents))
         base = sum(len(batch) for batch in self.placed[:-1])
-        outs = [PlaceResult(f"O{base + i + 1}") for i, _ in enumerate(intents)]
+        outs = [PlaceResult(None, error="거부") if it.tag in self.place_fail
+                else PlaceResult(f"O{base + i + 1}") for i, it in enumerate(intents)]
+        for it in intents:
+            gate = self.hold.get(str(it.tag))
+            if gate is not None:
+                await gate.wait()
+            if it.tag in self.place_raise:
+                raise TimeoutError("응답 없음")
         for it, out in zip(intents, outs, strict=True):  # HL 즉시 체결 — 통보가 응답보다 먼저
             q = self.fill_on_place.get(it.tag)
-            if q:
+            if q and out.order_id:
                 for h in self.on_fill:
                     h(Fill(fill_id=f"early-{out.order_id}", order_id=str(out.order_id), qty=q,
                            price=float(it.price or 0.0), ts=0, venue=Venue.HYPERLIQUID))
         return outs
+
+    async def cancel(self, order_id: str, account: Any = None, venue: Any = None) -> None:
+        self.canceled.append((order_id, account, venue))
+        if order_id in self.cancel_fail:
+            raise RuntimeError("취소 응답 없음")
 
 
 def _wall(h: int, m: int, s: float) -> float:
@@ -262,11 +280,11 @@ def test_core_command_saves_settings_and_guards_run() -> None:
     body = {"cmd": "nxt_open_settings", "underlying": "sk_hynix",
             "start_s": 0.5, "end_s": 5.0,
             "entries": [{"spread": 0.012, "qty": 100, "price_spread": 0.009,
-                         "target_profit": 0.002, "auto_exit": True}],
+                         "target_profit": 0.002, "stop_rate": 0.01}],
             "sum5_qty": 1000, "exclude_qty": 30, "min_spread": 0.003}  # 11-17 칸도 명령으로
     assert _nxt_open_command(None, state, body)["ok"]
     st = state.nxt_open.of(U)
-    assert st.entries[0] == Tier(0.012, 100, 0.009, 0.002, True)
+    assert st.entries[0] == Tier(0.012, 100, 0.009, 0.002, 0.01)
     assert (st.sum5_qty, st.exclude_qty, st.min_spread) == (1000.0, 30.0, 0.003)
     assert not _nxt_open_command(None, state, {**body, "start_s": 9.0, "end_s": 1.0})["ok"]
     # 실행: 엔진 없으면 거부, 단이 비어 있으면 거부
@@ -277,15 +295,24 @@ def test_core_command_saves_settings_and_guards_run() -> None:
                         wall=lambda: clk.wall)
     assert _nxt_open_command(eng, state, run)["errors"] == ["진입 단 없음"]
     assert "block은" in _nxt_open_command(eng, state, {**run, "block": "x"})["errors"][0]
-    assert _nxt_open_command(eng, state, {**run, "underlying": "sk_hynix"})["ok"]
+    # 손절률을 적은 단이 있는데 손절가율이 비면 거부(§4c-2) → 손절가율을 저장하면 켜진다
+    hyn = {**run, "underlying": "sk_hynix"}
+    assert _nxt_open_command(eng, state, hyn)["errors"] == ["손절가율 없음"]
+    assert _nxt_open_command(eng, state, {**body, "stop_price_rate": 0.015})["ok"]
+    assert st.stop_price_rate == 0.015
+    assert _nxt_open_command(eng, state, hyn)["ok"]
     assert st.run_entry is True and st.run_exit is False
     # 반만 채운 1단 + 완전한 2단 → 켜진다(사용자 2026-10-21: 반만 채운 단은 판정에서 빠질 뿐)
-    st.entries[0], st.entries[1] = Tier(0.002, 0, -0.005), Tier(0.001, 1, -0.004)
+    st.entries[0], st.entries[1] = Tier(0.002, 0, -0.005), Tier(0.001, 1, -0.004, 0.001, 0.01)
     assert _nxt_open_command(eng, state, {**run, "underlying": "sk_hynix"})["ok"]
     assert _nxt_open_command(eng, state, {**run, "underlying": "sk_hynix", "value": False})["ok"]
     assert st.run_entry is False
+    # 항상 자동청산(§4c-1, 사용자 2026-11-25 답 7 "가") — 완전한 단에 목수률이 비면 거부
+    st.entries[1] = Tier(0.001, 1, -0.004)
+    assert _nxt_open_command(eng, state, hyn)["errors"] == ["진입2 목수률 없음"]
+    st.entries[1] = Tier()
     # 기회가 지난 뒤(개장+10초+창 끝 지남) 켜면 거부 — 사용자 2026-10-21 "시간이 지났는데 안 꺼짐"
-    st.entries[0] = Tier(0.002, 1, -0.005)
+    st.entries[0] = Tier(0.002, 1, -0.005, 0.001, 0.01)
     clk.advance(10 * 60 + 20.0)  # 08:00:20
     assert _nxt_open_command(eng, state, {**run, "underlying": "sk_hynix"})["errors"] == [
         "개장 08:00:00 지남 — 개장 시각을 고치거나 내일 켜세요"]
@@ -333,8 +360,8 @@ async def test_auto_exit_places_opposite_order_when_strategy_order_fully_filled(
     # 지정가. 부분 체결엔 안 냄, 같은 체결번호는 한 번.
     eng, sys_, clk, screen = _engine(_wall(8, 0, 1.2))
     st = screen.of(U)
-    st.entries[0] = Tier(0.012, 100, 0.009, 0.002, True)   # 진입1 자동청산(목표수익률 0.2%)
-    st.entries[1] = Tier(0.010, 100, 0.007, 0.001, False)  # 체크 안 함
+    st.entries[0] = Tier(0.012, 100, 0.009, 0.002)   # 진입1 자동청산(목표수익률 0.2%)
+    st.entries[1] = Tier(0.010, 100, 0.007)          # 목수률 없는 단(실행 가드 밖 — 자동청산 없음)
     eng._on_quote(_nxt(1_729_000.0))
     clk.advance(1.0)
     eng._on_quote(_nxt(1_729_000.0))
@@ -349,7 +376,7 @@ async def test_auto_exit_places_opposite_order_when_strategy_order_fully_filled(
     sys_.on_fill[0](Fill(fill_id="f1", order_id="O1", qty=40.0, price=1303.5, ts=0,
                          venue=Venue.HYPERLIQUID))  # 중복 통보
     sys_.on_fill[0](Fill(fill_id="f2", order_id="O2", qty=100.0, price=1301.5, ts=0,
-                         venue=Venue.HYPERLIQUID))  # 체크 없음
+                         venue=Venue.HYPERLIQUID))  # 목수률 없는 단
     await _settle()
     assert len(sys_.placed) == 1
     pend = eng.live_snapshot()[U.value]["auto_pending"][0]
@@ -377,7 +404,7 @@ async def test_auto_exit_handles_fill_notified_before_place_response() -> None:
     # §4a-3 구현: HL 테이커 즉시 체결은 통보가 발주 응답보다 먼저 — 등록 전 체결을 보관했다 합친다
     eng, sys_, clk, screen = _engine(_wall(8, 0, 1.2))
     st = screen.of(U)
-    st.entries = [Tier(0.012, 100, 0.009, 0.002, True)]
+    st.entries = [Tier(0.012, 100, 0.009, 0.002)]
     sys_.fill_on_place["진입1"] = 100.0
     eng._on_quote(_nxt(1_729_000.0))
     clk.advance(1.0)
@@ -397,7 +424,7 @@ async def test_auto_exit_of_exit_tier_sells_above_avg_and_ignores_ls_fills() -> 
     eng, sys_, clk, screen = _engine(_wall(8, 0, 1.2))
     st = screen.of(U)
     st.run_entry = False
-    st.exits = [Tier(-0.004, 10, -0.002, 0.001, True)]  # 청산1, 목표수익률 0.1%
+    st.exits = [Tier(-0.004, 10, -0.002, 0.001)]  # 청산1, 목표수익률 0.1%
     sys_.trades[(U, Instrument.HL_PERP, "hl")] = 1310.0  # HL 현재가 — 기준 1310.25 범위 안(§4b)
     eng._on_quote(_nxt(1_770_000.0))
     clk.advance(1.0)
@@ -454,7 +481,7 @@ async def test_range_block_skips_tier_but_keeps_trying_until_window_end() -> Non
     # 자동청산도 금지 검사(§4a-4): 청산1(HL 매수)의 자동청산은 매도 — HL 1,300 ≤ 매도 한도 1,319.2면
     # 안 내고 실패 사유만
     st = screen.of(U)
-    st.exits = [Tier(-0.004, 10, -0.002, 0.001, True)]  # 목표수익률 0.1%(양수, 11-17)
+    st.exits = [Tier(-0.004, 10, -0.002, 0.001)]  # 목표수익률 0.1%(양수, 11-17)
     d.fired_tiers.clear()
     sys_.trades[(U, Instrument.HL_PERP, "hl")] = 1320.0
     eng._on_quote(_nxt(1_770_000.0))   # 청산괴리 −0.9% → 청산1(HL 매수) 발주
@@ -602,7 +629,8 @@ def test_core_run_refuses_when_quote_filter_blank() -> None:
     # 답 6 "가": 호가 필터 3칸은 셋 다 필수 — 비면 실행 켜기 거부(단 검사 다음)
     state = CoreState()
     st = state.nxt_open.of(U)
-    st.entries = [Tier(0.012, 100, 0.009)]
+    st.entries = [Tier(0.012, 100, 0.009, 0.002, 0.01)]
+    st.stop_price_rate = 0.012
     clk = Clock(_wall(7, 50, 0.0))
     eng = NxtOpenEngine(state.nxt_open, FakeSystem(), clock=lambda: clk.mono,
                         wall=lambda: clk.wall)
@@ -614,3 +642,285 @@ def test_core_run_refuses_when_quote_filter_blank() -> None:
     st.min_spread = 0.003
     assert _nxt_open_command(eng, state, run)["ok"] and st.run_entry
     assert _nxt_open_command(eng, state, {**run, "value": False})["ok"]  # 끄기는 검사 없음
+
+
+# --- 손절(§4c, 사용자 2026-11-25) ---
+
+def _hl_trade(sys_: FakeSystem, price: float) -> None:
+    """HL 체결(현재가) 한 건 — 저장소 값을 바꾸고 엔진의 on_trade 훅을 부른다."""
+    sys_.trades[(U, Instrument.HL_PERP, "hl")] = price
+    tick = TradeTick(underlying=U, instrument=Instrument.HL_PERP, price=price, market="hl")
+    for h in sys_.on_trade:
+        h(tick)
+
+
+def _hl_fill(sys_: FakeSystem, fid: str, oid: str, qty: float, price: float) -> None:
+    sys_.on_fill[0](Fill(fill_id=fid, order_id=oid, qty=qty, price=price, ts=0,
+                         venue=Venue.HYPERLIQUID))
+
+
+async def _entry_with_stop(stop_price_rate: float | None = 0.012,
+                           ) -> tuple[NxtOpenEngine, FakeSystem, NxtOpenScreen]:
+    """진입1(HL 매도 100, 목수률 0.2%·손절률 1%)이 나간 상태 — 주문번호 O1."""
+    eng, sys_, clk, screen = _engine(_wall(8, 0, 1.2))
+    st = screen.of(U)
+    st.entries = [Tier(0.012, 100, 0.009, 0.002, 0.01)]
+    st.stop_price_rate = stop_price_rate
+    eng._on_quote(_nxt(1_729_000.0))
+    clk.advance(1.0)
+    eng._on_quote(_nxt(1_729_000.0))
+    await _settle()
+    assert [[o.tag for o in b] for b in sys_.placed] == [["진입1"]]
+    return eng, sys_, screen
+
+
+async def test_stop_buys_back_open_qty_then_cancels_take_profit() -> None:
+    # 진입(HL매도) 단: C = A − B > 0 이고 HL 현재가 ≥ 평균가 × (1 + 손절률)이면 매수 손절 —
+    # 주문가 = 평균가 × (1 + 손절가율) 올림, GTC(IOC 제외). 발주가 성공하면 곧바로 익절 주문 취소
+    eng, sys_, _ = await _entry_with_stop()
+    _hl_fill(sys_, "f1", "O1", 100.0, 1304.4)        # 전량 체결 → 익절 O2(매수 100 @ 1301.7)
+    await _settle()
+    assert [o.tag for o in sys_.placed[1]] == ["진입1청산"]
+    _hl_fill(sys_, "t1", "O2", 40.0, 1301.7)         # 익절 40 체결 → B = 40, C = 60
+    pos = eng.live_snapshot()[U.value]["positions"][0]
+    assert (pos["filled"], pos["tp_order_id"], pos["tp_filled"], pos["open"]) == (
+        100.0, "O2", 40.0, 60.0)
+    _hl_trade(sys_, 1317.4)                          # 1304.4 × 1.01 = 1317.444 미만 → 아직
+    await _settle()
+    assert len(sys_.placed) == 2 and not sys_.canceled
+    _hl_trade(sys_, 1317.5)                          # 손절 조건
+    await _settle()
+    assert len(sys_.placed) == 3
+    o = sys_.placed[2][0]
+    # 1304.4 × (1 + 1% + 1.2%) = 1333.0968 → 매수 올림 1333.1
+    assert (o.side, o.qty, o.price, o.tag, o.source) == (
+        Side.BUY, 60.0, 1333.1, "진입1손절", "NXT개장")
+    assert o.priority_exempt and o.order_type.value == "limit"
+    assert sys_.canceled == [("O2", None, Venue.HYPERLIQUID)]   # 익절만(전략주문은 전량 체결)
+    snap = eng.live_snapshot()[U.value]
+    last = snap["results"][-1]
+    assert last["stop"] and last["order_id"] == "O3"
+    assert (last["side"], last["qty"]) == ("buy", 60.0)
+    assert snap["positions"][0]["stopped"]
+    _hl_trade(sys_, 1330.0)                          # 단마다 한 번 — 다시 내지 않는다
+    eng._on_quote(sys_.quotes[(U, Instrument.HL_PERP, "hl")])
+    await _settle()
+    assert len(sys_.placed) == 3 and len(sys_.canceled) == 1
+
+
+async def test_stop_on_partial_entry_cancels_rest_and_never_places_take_profit() -> None:
+    # 전략주문이 일부만 체결된 상태(익절 주문 없음)에서도 A = 그때까지 체결량으로 손절하고, 남은
+    # 미체결을 취소한다. 그 뒤 늦게 전량 체결돼도 익절은 내지 않는다(§4c-6)
+    eng, sys_, _ = await _entry_with_stop()
+    _hl_fill(sys_, "f1", "O1", 30.0, 1304.0)
+    _hl_trade(sys_, 1320.0)                          # ≥ 1304 × 1.01 = 1317.04
+    await _settle()
+    assert [[o.tag for o in b] for b in sys_.placed] == [["진입1"], ["진입1손절"]]
+    o = sys_.placed[1][0]
+    assert (o.side, o.qty, o.price) == (Side.BUY, 30.0, 1332.7)   # 1304 × 1.022 = 1332.688 올림
+    assert sys_.canceled == [("O1", None, Venue.HYPERLIQUID)]     # 전략주문 미체결 취소
+    _hl_fill(sys_, "f2", "O1", 70.0, 1304.0)         # 취소보다 먼저 체결된 늦은 통보
+    await _settle()
+    assert len(sys_.placed) == 2                     # 익절 주문 없음
+    snap = eng.live_snapshot()[U.value]
+    assert snap["auto_pending"] == []
+    # 그 70은 익절도 손절도 없다 — 주문은 더 내지 않고 상태줄 이력·로그로 알린다(§4c-6 [OPEN])
+    last = snap["results"][-1]
+    assert last["stop"] and last["order_id"] is None
+    assert last["info"] == "뒤 추가 체결 — 주문 없는 수량 70(직접 정리)"
+    assert results_summary([last]) == "진입1손절 뒤 추가 체결 — 주문 없는 수량 70(직접 정리)"
+
+
+async def test_stop_of_exit_tier_sells_below_avg() -> None:
+    # 청산(HL매수) 단은 대칭: HL 현재가 ≤ 평균가 × (1 − 손절률)이면 매도, 주문가 = 평균가 ×
+    # (1 − 손절가율) 내림(사용자 2026-11-25 답 8)
+    eng, sys_, clk, screen = _engine(_wall(8, 0, 1.2))
+    st = screen.of(U)
+    st.run_entry = False
+    st.exits = [Tier(-0.004, 10, -0.002, 0.001, 0.01)]
+    st.stop_price_rate = 0.012
+    sys_.trades[(U, Instrument.HL_PERP, "hl")] = 1310.0
+    eng._on_quote(_nxt(1_770_000.0))
+    clk.advance(1.0)
+    eng._on_quote(_nxt(1_770_000.0))
+    await _settle()
+    assert [o.tag for o in sys_.placed[-1]] == ["청산1"]
+    _hl_fill(sys_, "h1", "O1", 10.0, 1301.0)
+    await _settle()
+    assert [o.tag for o in sys_.placed[-1]] == ["청산1청산"]
+    _hl_trade(sys_, 1288.0)                          # 1301 × 0.99 = 1287.99 초과 → 아직
+    await _settle()
+    assert len(sys_.placed) == 2
+    _hl_trade(sys_, 1287.9)
+    await _settle()
+    o = sys_.placed[-1][0]
+    # 1301 × (1 − 1% − 1.2%) = 1272.378 → 매도 내림 1272.3
+    assert (o.side, o.qty, o.price, o.tag) == (Side.SELL, 10.0, 1272.3, "청산1손절")
+    assert sys_.canceled == [("O2", None, Venue.HYPERLIQUID)]
+
+
+async def test_stop_waits_while_blocked_and_never_resends_after_failure() -> None:
+    # 손절가율이 없거나 범위제한(§4b)에 걸린 틱엔 내지 않고 한 번으로 치지 않는다(사유는 한 번).
+    # 발주가 거부되면 익절 주문은 그대로 두고 다시 보내지 않는다(L11)
+    eng, sys_, screen = await _entry_with_stop(stop_price_rate=None)
+    st, d = screen.of(U), eng._day(U)
+    _hl_fill(sys_, "f1", "O1", 100.0, 1304.4)
+    await _settle()
+    assert len(sys_.placed) == 2                     # 익절 O2
+    _hl_trade(sys_, 1320.0)
+    await _settle()
+    assert len(sys_.placed) == 2 and d.note == "진입1손절 안 냄 — 손절가율 없음"
+    st.stop_price_rate = 0.012
+    d.hl_base = 1270.0                               # 매수 한도 1,308.1 — HL 1,320은 매수 금지
+    _hl_trade(sys_, 1320.0)
+    await _settle()
+    assert len(sys_.placed) == 2
+    assert d.note == "진입1손절 안 냄 — 매수 금지 — HL 1,320.0 ≥ 한도 1,308.1(기준 1,270.0 +3%)"
+    assert not eng.live_snapshot()[U.value]["positions"][0]["stopped"]
+    d.hl_base = 1310.25                              # 범위 안으로 돌아오면 낸다
+    sys_.place_fail = {"진입1손절"}                   # 그런데 발주가 거부된다
+    _hl_trade(sys_, 1320.0)
+    await _settle()
+    assert len(sys_.placed) == 3
+    last = eng.live_snapshot()[U.value]["results"][-1]
+    assert last["stop"] and last["order_id"] is None and last["error"] == "거부"
+    assert sys_.canceled == []                       # 손절이 안 나갔으니 익절 주문은 그대로
+    sys_.place_fail = set()
+    _hl_trade(sys_, 1325.0)
+    await _settle()
+    assert len(sys_.placed) == 3                     # 다시 보내지 않는다
+
+
+async def test_stop_notes_cancel_failure_without_retry() -> None:
+    eng, sys_, _ = await _entry_with_stop()
+    _hl_fill(sys_, "f1", "O1", 100.0, 1304.4)
+    await _settle()
+    sys_.cancel_fail = {"O2"}
+    _hl_trade(sys_, 1320.0)
+    await _settle()
+    assert [o.tag for o in sys_.placed[-1]] == ["진입1손절"]
+    assert sys_.canceled == [("O2", None, Venue.HYPERLIQUID)]
+    assert eng._day(U).note == "진입1손절 뒤 익절 주문 #O2 취소 실패"
+    _hl_trade(sys_, 1321.0)
+    await _settle()
+    assert len(sys_.canceled) == 1                   # 취소도 다시 보내지 않는다(L11)
+
+
+async def test_take_profit_arriving_after_stop_is_canceled() -> None:
+    # 익절 발주가 오가는 사이 손절이 나가면, 익절 주문번호를 받는 즉시 그 주문을 취소한다 —
+    # 안 그러면 손절 뒤에 익절 주문이 호가창에 남는다
+    eng, sys_, _ = await _entry_with_stop()
+    gate = asyncio.Event()
+    sys_.hold["진입1청산"] = gate
+    _hl_fill(sys_, "f1", "O1", 100.0, 1304.4)        # 전량 → 익절 발주 시작(응답 대기)
+    await _settle()
+    assert [[o.tag for o in b] for b in sys_.placed] == [["진입1"], ["진입1청산"]]
+    _hl_trade(sys_, 1320.0)                          # 그 사이 손절
+    await _settle()
+    assert [o.tag for o in sys_.placed[-1]] == ["진입1손절"]
+    assert sys_.canceled == []                       # 아직 익절 주문번호를 모른다
+    gate.set()
+    await _settle()
+    assert sys_.canceled == [("O2", None, Venue.HYPERLIQUID)]
+
+
+async def test_take_profit_kept_when_stop_in_flight_is_rejected() -> None:
+    # 익절 응답이 손절 응답보다 먼저 와도, 손절이 **접수되기 전에는** 익절을 취소하지 않는다 —
+    # 손절이 거부되면 익절 주문은 남아야 한다(검토 2026-11-25 지적 1: 둘 다 없는 포지션 방지)
+    eng, sys_, _ = await _entry_with_stop()
+    tp_gate, stop_gate = asyncio.Event(), asyncio.Event()
+    sys_.hold["진입1청산"], sys_.hold["진입1손절"] = tp_gate, stop_gate
+    sys_.place_fail = {"진입1손절"}
+    _hl_fill(sys_, "f1", "O1", 100.0, 1304.4)        # 익절 발주 시작(응답 대기)
+    await _settle()
+    _hl_trade(sys_, 1320.0)                          # 손절 발주 시작(응답 대기)
+    await _settle()
+    tp_gate.set()                                    # 익절 응답이 먼저
+    await _settle()
+    assert sys_.canceled == []                       # 손절 결과를 모르는 동안은 취소 안 함
+    stop_gate.set()                                  # 손절은 거부
+    await _settle()
+    assert sys_.canceled == []                       # 익절 주문은 그대로
+    pos = eng.live_snapshot()[U.value]["positions"][0]
+    assert pos["tp_order_id"] == "O2" and pos["stopped"]
+
+
+async def test_take_profit_canceled_once_when_both_responses_overlap() -> None:
+    # 익절 응답 → 손절 응답(접수) 순서로 겹쳐 와도 익절 취소는 한 번(검토 2026-11-25 지적 2)
+    eng, sys_, _ = await _entry_with_stop()
+    tp_gate, stop_gate = asyncio.Event(), asyncio.Event()
+    sys_.hold["진입1청산"], sys_.hold["진입1손절"] = tp_gate, stop_gate
+    _hl_fill(sys_, "f1", "O1", 100.0, 1304.4)
+    await _settle()
+    _hl_trade(sys_, 1320.0)
+    await _settle()
+    tp_gate.set()
+    await _settle()
+    assert sys_.canceled == []
+    stop_gate.set()
+    await _settle()
+    assert sys_.canceled == [("O2", None, Venue.HYPERLIQUID)]
+    _hl_trade(sys_, 1321.0)
+    await _settle()
+    assert len(sys_.canceled) == 1
+
+
+async def test_stop_send_exception_is_recorded_and_not_retried() -> None:
+    # 손절 발주가 예외(전송 실패·시간 초과 = 결과 모름)로 끝나면 기록만 하고 다시 보내지 않으며,
+    # 익절 주문도 건드리지 않는다(L11)
+    eng, sys_, _ = await _entry_with_stop()
+    _hl_fill(sys_, "f1", "O1", 100.0, 1304.4)
+    await _settle()
+    sys_.place_raise = {"진입1손절"}
+    _hl_trade(sys_, 1320.0)
+    await _settle()
+    last = eng.live_snapshot()[U.value]["results"][-1]
+    assert last["stop"] and last["order_id"] is None and "TimeoutError" in last["error"]
+    assert sys_.canceled == []
+    sys_.place_raise = set()
+    _hl_trade(sys_, 1321.0)
+    await _settle()
+    assert [o.tag for b in sys_.placed for o in b].count("진입1손절") == 1
+
+
+async def test_stop_watch_survives_open_time_change_and_uses_rate_at_order_time() -> None:
+    # 개장 시각을 바꿔 오늘 상태를 새로 시작해도 이미 나간 주문의 손절 감시는 이어진다(§4c-7,
+    # 검토 지적 6). 손절가율은 발주 때 값을 쓴다 — 그 뒤 설정을 바꿔도 나간 단엔 영향 없음(지적 8)
+    eng, sys_, screen = await _entry_with_stop()
+    _hl_fill(sys_, "f1", "O1", 100.0, 1304.4)
+    await _settle()
+    screen.of(U).stop_price_rate = 0.05              # 발주 뒤 바꾼 값 — 쓰이지 않는다
+    eng.reset_day(U)
+    assert eng.live_snapshot()[U.value]["positions"][0]["order_id"] == "O1"
+    eng._day(U).hl_base = 1310.25                    # 새 상태엔 기준가가 없어 다시 잡아 준다
+    _hl_trade(sys_, 1320.0)
+    await _settle()
+    o = sys_.placed[-1][0]
+    assert (o.tag, o.price) == ("진입1손절", 1333.1)  # 1304.4 × 1.022(발주 때 1.2%) 올림
+    assert sys_.canceled == [("O2", None, Venue.HYPERLIQUID)]
+
+
+def test_settings_save_rechecks_run_guards_while_running() -> None:
+    # 실행 중 채운 단이 목수률 없이(또는 손절가율 없이 손절률만) 판정에 들어가지 않게, 실행 중인
+    # 세트는 저장 때도 켜기 가드를 본다(§4c-1·2, 검토 2026-11-25 지적 10)
+    state = CoreState()
+    st = state.nxt_open.of(U)
+    st.entries[0] = Tier(0.012, 100, 0.009, 0.002, 0.01)
+    st.run_entry = True
+    body = {"cmd": "nxt_open_settings", "underlying": "sk_hynix"}
+    ok_tier = {"spread": 0.012, "qty": 100, "price_spread": 0.009, "target_profit": 0.002,
+               "stop_rate": 0.01}
+    bad = {"spread": 0.010, "qty": 50, "price_spread": 0.007}
+    out = _nxt_open_command(None, state, {**body, "entries": [ok_tier, bad]})
+    assert out["errors"] == ["진입2 목수률 없음 — 실행 중엔 저장 안 함"]
+    assert st.entries[1] == Tier()                   # 거부면 그대로
+    no_stop = {**bad, "target_profit": 0.001}        # 손절률도 필수(§4c-13)
+    out = _nxt_open_command(None, state, {**body, "entries": [ok_tier, no_stop]})
+    assert out["errors"] == ["진입2 손절률 없음 — 실행 중엔 저장 안 함"]
+    out = _nxt_open_command(None, state, {**body, "entries": [ok_tier]})
+    assert out["errors"] == ["손절가율 없음 — 실행 중엔 저장 안 함"]
+    assert _nxt_open_command(None, state, {**body, "entries": [ok_tier],
+                                           "stop_price_rate": 0.012})["ok"]
+    # 꺼진 세트(청산)는 저장 때 안 본다 — 반만 고치는 중일 수 있다
+    assert _nxt_open_command(None, state, {**body, "exits": [
+        {"spread": -0.004, "qty": 10, "price_spread": -0.002}]})["ok"]

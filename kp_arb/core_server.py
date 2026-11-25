@@ -868,7 +868,12 @@ def _nxt_open_command(engine: NxtOpenEngine | None, state: CoreState,
     """오전 NXT 개장 매매 명령(DESIGN-nxt-open.md §6) — nxt_open_settings(종목 설정 저장) ·
     nxt_open_run(실행 켜기/끄기 — block entry|exit). 설정은 엔진 없이도 저장되고, 실행은 엔진이
     있어야 한다."""
-    from .nxt_open import apply_settings, filter_settings_error, run_block_error
+    from .nxt_open import (
+        apply_settings,
+        filter_settings_error,
+        run_block_error,
+        stop_settings_error,
+    )
 
     cmd = body.get("cmd")
     try:
@@ -878,29 +883,44 @@ def _nxt_open_command(engine: NxtOpenEngine | None, state: CoreState,
     st = state.nxt_open.of(u)
     if cmd == "nxt_open_settings":
         open_before = st.open_hms
-        errors = apply_settings(st, {k: v for k, v in body.items()
-                                     if k in ("start_s", "end_s", "open_hms", "ref_qty",
-                                              "entries", "exits", "hl_base_hms",
-                                              "range_limit", "sum5_qty", "exclude_qty",
-                                              "min_spread")},
-                                sz_decimals=engine.sz_decimals(u) if engine else None)
+        picked = {k: v for k, v in body.items()
+                  if k in ("start_s", "end_s", "open_hms", "ref_qty", "entries", "exits",
+                           "hl_base_hms", "range_limit", "sum5_qty", "exclude_qty",
+                           "min_spread", "stop_price_rate")}
+        sz_dec = engine.sz_decimals(u) if engine else None
+        # 실행 중인 세트는 저장 때도 켜기 가드를 다시 본다 — 실행 중 채운 단이 목수률 없이(또는
+        # 손절가율 없이 손절률만) 판정에 들어가는 길을 막는다(§4c-1·2, 검토 2026-11-25 지적 10).
+        # 사본에 먼저 넣어 보고 통과할 때만 실제 설정에 반영한다
+        if st.run_entry or st.run_exit:
+            import copy
+
+            trial = copy.deepcopy(st)
+            if not apply_settings(trial, picked, sz_decimals=sz_dec):
+                for on, tiers, label in ((st.run_entry, trial.entries, "진입"),
+                                         (st.run_exit, trial.exits, "청산")):
+                    why = (run_block_error(tiers, label) or stop_settings_error(trial)) if on \
+                        else None
+                    if why:
+                        return _fail([f"{why} — 실행 중엔 저장 안 함"])
+        errors = apply_settings(st, picked, sz_decimals=sz_dec)
         if errors:
             return _fail(errors)
         if engine is not None and st.open_hms != open_before:
             engine.reset_day(u)  # 개장 시각이 바뀌면 오늘 상태 다시(사용자 2026-10-21)
-        # 단 = (스프레드, 수량, 주문가, 목표수익률, 자동청산) — 기준수량·HL기준·범위·호가 필터도
-        # 같이(2026-10-30, 운영 로그 역추적용)
+        # 단 = (스프레드, 수량, 주문가, 목표수익률, 손절률) — 기준수량·HL기준·범위·손절가율·호가
+        # 필터도 같이(2026-10-30, 운영 로그 역추적용; 손절 칸은 2026-11-25 §4c)
         logging.getLogger("kp_arb.nxt_open").info(
             "[NXT개장] %s 설정 저장: 창 +%.1f~+%.1f초 개장 %s 기준수량 %g HL기준 %s 범위 %g%% "
-            "5호가합 %s 호가제외수량 %s 최소호가스프레드 %s 진입 %s 청산 %s",
+            "손절가율 %s 5호가합 %s 호가제외수량 %s 최소호가스프레드 %s 진입 %s 청산 %s",
             u.value, st.start_s, st.end_s, st.open_hms, st.ref_qty, st.hl_base_hms,
-            st.range_limit * 100,  # 필터 3칸은 비면 None(§1a) — "-"로
+            st.range_limit * 100,  # 손절가율·필터 3칸은 비면 None — "-"로
+            f"{st.stop_price_rate * 100:g}%" if st.stop_price_rate is not None else "-",
             f"{st.sum5_qty:g}" if st.sum5_qty is not None else "-",
             f"{st.exclude_qty:g}" if st.exclude_qty is not None else "-",
             f"{st.min_spread * 100:g}%" if st.min_spread is not None else "-",
-            [(t.spread, t.qty, t.price_spread, t.target_profit, t.auto_exit)
+            [(t.spread, t.qty, t.price_spread, t.target_profit, t.stop_rate)
              for t in st.entries],
-            [(t.spread, t.qty, t.price_spread, t.target_profit, t.auto_exit)
+            [(t.spread, t.qty, t.price_spread, t.target_profit, t.stop_rate)
              for t in st.exits])
         return _ok()
     if cmd == "nxt_open_run":
@@ -915,6 +935,9 @@ def _nxt_open_command(engine: NxtOpenEngine | None, state: CoreState,
         if why:
             return _fail([why])
         why = filter_settings_error(st) if value else None  # 호가 필터 3칸 필수(§1a, 답 6 "가")
+        if why:
+            return _fail([why])
+        why = stop_settings_error(st) if value else None  # 손절률을 적었으면 손절가율도(§4c-2)
         if why:
             return _fail([why])
         over = engine.chance_over(u) if value else None

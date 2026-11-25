@@ -32,11 +32,13 @@ class Tier:
     spread: float | None = None
     qty: float = 0.0
     price_spread: float | None = None
-    # 자동청산(§4a): 체크된 단은 전략주문이 전량 체결되면 반대 방향 주문. 2026-11-17부터 가격은
+    # 자동청산(§4a): 전략주문이 전량 체결되면 반대 방향 주문. 2026-11-17부터 가격은
     # 체결평균가 × (1 ∓ 목표수익률) — ~~청산가 스프레드(exit_price_spread, 10-29)~~는 뜻이 달라
-    # 복원하지 않는다(옛 저장값 버림).
+    # 복원하지 않는다(옛 저장값 버림). 2026-11-25 체크(auto_exit) 폐지 — 항상 자동청산(§4c-1).
     target_profit: float | None = None  # 목표수익률(주문가 옆 입력, 양수 % → 소수)
-    auto_exit: bool = False             # 자동청산 체크
+    # 손절률(§4c, 사용자 2026-11-25): HL 현재가가 체결평균가에서 이만큼 불리하게 가면 손절.
+    # 양수 % → 소수, 비면 그 단은 손절 없음
+    stop_rate: float | None = None
 
     def valid(self) -> bool:
         return self.spread is not None and self.qty > 0 and self.price_spread is not None
@@ -60,12 +62,26 @@ def run_block_error(tiers: list[Tier], label: str) -> str | None:
     그때부터 판정에 들어간다(judge가 valid()만 본다)."""
     if not any(t.valid() for t in tiers):
         return f"{label} 단 없음"
-    # 자동청산을 체크한 단은 목표수익률도 있어야 켠다(§4a-5, 사용자 2026-10-29 확인 4 — 11-17부터
-    # 청산가 대신 목표수익률)
-    bad = [i + 1 for i, t in enumerate(tiers) if t.valid() and t.auto_exit
-           and t.target_profit is None]
-    if bad:
-        return f"{label}{bad[0]} 자동청산 단 목표수익률 없음"
+    # 항상 자동청산(§4c-1, 사용자 2026-11-25 답 7 "가") — 완전한 단은 목수률(목표수익률)도 있어야
+    # 켠다. ~~자동청산을 체크한 단만(10-29 확인 4)~~. 손절률도 필수(§4c-13, 사용자 같은 날 "목수율,
+    # 손절율 빈칸이면 사용자 알림 주고 실행 X")
+    for i, t in enumerate(tiers):
+        if not t.valid():
+            continue
+        if t.target_profit is None:
+            return f"{label}{i + 1} 목수률 없음"
+        if t.stop_rate is None:
+            return f"{label}{i + 1} 손절률 없음"
+    return None
+
+
+def stop_settings_error(st: NxtOpenSettings) -> str | None:
+    """실행 켜기 가드(§4c-2) — 손절률을 적은 완전한 단이 있는데 손절가율(종목 하나)이 비면 거부.
+    없으면 None."""
+    if st.stop_price_rate is not None:
+        return None
+    if any(t.valid() and t.stop_rate is not None for t in st.entries + st.exits):
+        return "손절가율 없음"
     return None
 
 
@@ -76,19 +92,49 @@ def opposite(side: Side) -> Side:
 
 @dataclass
 class AutoExit:
-    """자동청산 대기 한 건(§4a) — 전략주문 주문번호에 걸어 두고 전량 체결되면 낸다. 가격은 전량
-    체결된 뒤 체결평균가 × (1 ∓ 목표수익률)(사용자 2026-11-17) — 발주 때는 모른다."""
+    """전략주문 한 건의 추적 기록 — 자동청산(§4a)과 손절(§4c). 전략주문 주문번호에 걸어 두고
+    전량 체결되면 익절 주문을 낸다(가격은 체결평균가 × (1 ∓ 목표수익률), 사용자 2026-11-17 —
+    발주 때는 모른다). 손절률이 있으면 익절이나 손절로 끝날 때까지 남아 A(전략주문 체결량)·
+    B(익절 주문 체결량)를 센다 — 손절 수량 C = A − B(사용자 2026-11-25)."""
 
     order_id: str
     block: str
     index: int
-    side: Side            # 자동청산 주문 방향(전략주문의 반대)
+    side: Side            # 자동청산·손절 주문 방향(전략주문의 반대)
     qty: float            # 전략주문 수량 = 자동청산 수량
     target_profit: float  # 목표수익률(소수)
-    filled: float = 0.0
+    filled: float = 0.0    # A — 전략주문 체결량
     priced: float = 0.0    # 가격이 실린 체결 수량(평균가 분모)
     notional: float = 0.0  # Σ 체결수량 × 체결가 — 평균가용
     fill_ids: set[str] = field(default_factory=set)
+    stop_rate: float | None = None   # 손절률(소수) — None이면 이 단은 손절 없음
+    tp_sent: bool = False            # 익절 주문을 내려고 했다(전량 체결 뒤 한 번 — 결과와 무관)
+    tp_order_id: str | None = None   # 익절 주문번호(발주 성공 뒤)
+    tp_filled: float = 0.0           # B — 익절 주문 체결량
+    tp_fill_ids: set[str] = field(default_factory=set)
+    stopped: bool = False            # 손절 주문을 내려고 했다(단마다 한 번 — 재전송 없음, L11)
+    # 손절 주문번호 — **접수된 뒤에만** 있다. 익절 주문 취소는 이 값으로 판단한다(stopped만 보고
+    # 취소하면 손절이 거부됐을 때 익절도 손절도 없는 포지션이 남는다 — 검토 2026-11-25 지적 1)
+    stop_order_id: str | None = None
+    tp_cancel_sent: bool = False     # 익절 주문 취소를 보냈다(한 번만 — 검토 지적 2)
+    stop_qty: float = 0.0            # 손절 주문 수량(그 뒤 늘어난 체결을 알리는 기준)
+    # 발주 때의 손절가율(종목 설정값을 그때 잡아 둔다 — 손절률과 같은 시점, 검토 지적 8). 그때
+    # 없었으면 None이고 손절 순간의 설정값을 본다
+    stop_price_rate: float | None = None
+
+    def add_tp_fill(self, fill_id: str, qty: float) -> None:
+        """익절 주문의 체결 누적(같은 체결번호는 한 번) — B."""
+        if fill_id in self.tp_fill_ids:
+            return
+        self.tp_fill_ids.add(fill_id)
+        self.tp_filled += max(0.0, qty)
+
+    def open_qty(self) -> float:
+        """C = A − B — 아직 익절되지 않은 체결 수량(0 미만은 0). 부분 체결을 더한 값은 부동소수
+        찌꺼기가 남는다(실측 2026-11-25: 0.086 + 0.714 = 0.7999999999999999 → C = 1.1e-16) —
+        그런 값은 0으로 본다(먼지 수량으로 손절이 나가면 안 된다)."""
+        left = self.filled - self.tp_filled
+        return left if left > 1e-9 else 0.0
 
     def add_fill(self, fill_id: str, qty: float, price: float = 0.0) -> bool:
         """체결 누적(같은 체결번호는 한 번). 전량(수량 − 1e-9 이상)이 되면 True. 가격이 안 실린
@@ -124,6 +170,45 @@ def auto_exit_price(avg: float, target_profit: float, side: Side,
     return hl_round_price(raw, side, sz_decimals, maker=True)
 
 
+def stop_triggered(side: Side, avg: float | None, stop_rate: float | None,
+                   hl_now: float | None) -> bool:
+    """손절 조건(§4c-4, 사용자 2026-11-25) — side = **손절 주문 방향**(전략주문의 반대).
+    매수 손절(진입 = HL매도 단): HL 현재가 ≥ 체결평균가 × (1 + 손절률).
+    매도 손절(청산 = HL매수 단): HL 현재가 ≤ 체결평균가 × (1 − 손절률).
+    평균가·손절률·현재가 중 하나라도 없거나 0 이하면 False(수량 C > 0은 부르는 쪽이 본다)."""
+    if avg is None or stop_rate is None or hl_now is None:
+        return False
+    if avg <= 0 or stop_rate <= 0 or hl_now <= 0:
+        return False
+    if side is Side.BUY:
+        return hl_now >= avg * (1.0 + stop_rate)
+    return hl_now <= avg * (1.0 - stop_rate)
+
+
+def stop_price(avg: float, stop_rate: float, stop_price_rate: float, side: Side,
+               sz_decimals: int | None) -> float | None:
+    """손절 주문가(§4c-13, 사용자 2026-11-25 "주문가격 = 체결평균가 × (1 + 손절률 + 손절가율)"):
+    매수 손절 = 체결평균가 × (1 + 손절률 + 손절가율)을 **올림**, 매도 손절 = 체결평균가 ×
+    (1 − 손절률 − 손절가율)을 **내림** — 손절가율은 손절 조건값에서 더 얹는 폭이고, 체결되는 쪽으로
+    맞춘다(익절과 반대). 평균가·손절률·손절가율이 0 이하면 None."""
+    if avg <= 0 or stop_rate <= 0 or stop_price_rate <= 0:
+        return None
+    gap = stop_rate + stop_price_rate
+    raw = avg * (1.0 + gap) if side is Side.BUY else avg * (1.0 - gap)
+    if raw <= 0:
+        return None
+    return hl_round_price(raw, side, sz_decimals)
+
+
+def floor_qty(qty: float, sz_decimals: int | None) -> float:
+    """수량을 HL 수량 소수 자리로 내림(손절 수량 C — 올리면 가진 것보다 많이 닫는다). 자리수를
+    모르면 그대로. 부동소수 오차(0.30000000000000004)는 먼저 걷어 낸다."""
+    if sz_decimals is None:
+        return qty
+    scale = float(10 ** sz_decimals)
+    return float(int(round(qty * scale, 6))) / scale
+
+
 def _tiers() -> list[Tier]:
     return [Tier() for _ in range(TIERS)]
 
@@ -148,6 +233,9 @@ class NxtOpenSettings:
     sum5_qty: float | None = None
     exclude_qty: float | None = None
     min_spread: float | None = None
+    # 손절가율(§4c, 사용자 2026-11-25): 손절 주문가 = 체결평균가 × (1 ± 손절가율) — 종목 하나,
+    # 모든 단이 같이 쓴다. 양수 % → 소수, 비면 None(손절률을 적은 단이 있으면 실행 켤 때 거부)
+    stop_price_rate: float | None = None
     entries: list[Tier] = field(default_factory=_tiers)
     exits: list[Tier] = field(default_factory=_tiers)
     run_entry: bool = False   # 진입(HL매도) 실행 — 화면 표의 병합 버튼(사용자 2026-10-20 목업)
@@ -174,7 +262,8 @@ class Plan:
     side: Side        # entry → SELL, exit → BUY
     qty: float
     price_spread: float
-    target_profit: float | None = None  # 자동청산(§4a) 목표수익률 — 체크된 단만, 아니면 None
+    target_profit: float | None = None  # 자동청산(§4a) 목표수익률 — 없는 단은 None
+    stop_rate: float | None = None      # 손절률(§4c) — 없는 단은 None
 
 
 # --- 계산 ---
@@ -407,7 +496,7 @@ def judge(entry_disp: float | None, exit_disp: float | None, settings: NxtOpenSe
                 continue
             if t.valid() and t.spread is not None and entry_disp >= t.spread:
                 plans.append(Plan("entry", i, Side.SELL, t.qty, float(t.price_spread or 0.0),
-                                  _auto_spread(t)))
+                                  t.target_profit, t.stop_rate))
     if plans:
         return plans
     if exit_disp is not None and settings.run_exit:
@@ -416,13 +505,8 @@ def judge(entry_disp: float | None, exit_disp: float | None, settings: NxtOpenSe
                 continue
             if t.valid() and t.spread is not None and exit_disp <= t.spread:
                 plans.append(Plan("exit", i, Side.BUY, t.qty, float(t.price_spread or 0.0),
-                                  _auto_spread(t)))
+                                  t.target_profit, t.stop_rate))
     return plans
-
-
-def _auto_spread(t: Tier) -> float | None:
-    """자동청산 체크 + 목표수익률이 있는 단만 목표수익률(§4a)."""
-    return t.target_profit if t.auto_exit and t.target_profit is not None else None
 
 
 # --- 저장·복원(core_state.json) ---
@@ -435,13 +519,15 @@ def _tier_from(raw: object) -> Tier:
         v = raw.get(key)
         if isinstance(v, int | float) and not isinstance(v, bool):
             setattr(out, key, float(v))
-    tp = raw.get("target_profit")  # 양수만(0·음수·옛 청산가 키는 없음으로)
-    if isinstance(tp, int | float) and not isinstance(tp, bool) and tp > 0:
-        out.target_profit = float(tp)
+    # 목표수익률·손절률은 양수만(0·음수·옛 청산가 키는 없음으로). 옛 auto_exit 키는 읽지 않는다
+    # (2026-11-25 항상 자동청산)
+    for key in ("target_profit", "stop_rate"):
+        v = raw.get(key)
+        if isinstance(v, int | float) and not isinstance(v, bool) and v > 0:
+            setattr(out, key, float(v))
     q = raw.get("qty")
     if isinstance(q, int | float) and not isinstance(q, bool) and q >= 0:
         out.qty = float(q)
-    out.auto_exit = raw.get("auto_exit") is True
     return out
 
 
@@ -490,6 +576,9 @@ def settings_from_dict(raw: object) -> NxtOpenSettings:
     ms = raw.get("min_spread")
     if isinstance(ms, int | float) and not isinstance(ms, bool) and ms > 0:
         st.min_spread = float(ms)
+    sp = raw.get("stop_price_rate")  # 손절가율(§4c) — 양수만, 아니면 없음
+    if isinstance(sp, int | float) and not isinstance(sp, bool) and sp > 0:
+        st.stop_price_rate = float(sp)
     for key in ("entries", "exits"):
         rows = raw.get(key)
         if isinstance(rows, list):
@@ -530,15 +619,19 @@ def apply_settings(st: NxtOpenSettings, body: dict[str, Any],
         errors.append("개장 시각은 HH:MM:SS")
     if "hl_base_hms" in body and new.hl_base_hms != body["hl_base_hms"]:
         errors.append("HL기준시간은 HH:MM:SS")
-    # 목표수익률은 양수만(사용자 2026-11-17) — 음수는 거부(0·빈칸은 없음)
-    for key in ("entries", "exits"):
-        rows = body.get(key)
-        if isinstance(rows, list) and any(
-                isinstance(r, dict) and isinstance(r.get("target_profit"), int | float)
-                and not isinstance(r.get("target_profit"), bool) and r["target_profit"] < 0
-                for r in rows):
-            errors.append("목표수익률은 양수만")
-            break
+    # 목표수익률·손절률은 양수만(사용자 2026-11-17·11-25) — 음수는 거부(0·빈칸은 없음)
+    for field_key, name in (("target_profit", "목표수익률"), ("stop_rate", "손절률")):
+        for key in ("entries", "exits"):
+            rows = body.get(key)
+            if isinstance(rows, list) and any(
+                    isinstance(r, dict) and isinstance(r.get(field_key), int | float)
+                    and not isinstance(r.get(field_key), bool) and r[field_key] < 0
+                    for r in rows):
+                errors.append(f"{name}은 양수만")
+                break
+    sp = body.get("stop_price_rate")
+    if isinstance(sp, int | float) and not isinstance(sp, bool) and sp < 0:
+        errors.append("손절가율은 양수만")
     # 호가 필터(§1a): 5호가합·최소호가스프레드에 0 이하를 적으면 거부(빈칸은 "없음"으로 저장되고
     # 실행 켤 때 거부) — 0을 넣었는데 "값 없음"이 나오는 혼동을 막는다(검토 2026-11-17)
     for key, name in (("sum5_qty", "5호가합은"), ("min_spread", "최소호가스프레드는")):
@@ -553,6 +646,7 @@ def apply_settings(st: NxtOpenSettings, body: dict[str, Any],
     st.hl_base_hms, st.range_limit = new.hl_base_hms, new.range_limit  # 10-29 추가 칸
     st.sum5_qty, st.exclude_qty, st.min_spread = (  # 11-17 호가 필터 칸(§1a)
         new.sum5_qty, new.exclude_qty, new.min_spread)
+    st.stop_price_rate = new.stop_price_rate  # 11-25 손절가율(§4c)
     return []
 
 

@@ -98,18 +98,47 @@ def row_complete(spread: str, qty: str, price: str) -> bool:
     return frac_of(spread) is not None and qty_of(qty) > 0 and frac_of(price) is not None
 
 
+def missing_rates_text(rows: list[tuple[Any, ...]], label: str,
+                       stop_price_rate: str | None = None) -> str | None:
+    """실행 켜기 전 알림 글(§4c-13, 사용자 2026-11-25 "목수율, 손절율 빈칸이면 사용자 알림 주고
+    실행 X") — 완전한 단(Sprd·수량·주문가)에 목수률이나 손절률이 비었으면(0도 빈칸) 그 단과 빈 칸
+    이름, 없으면 None. 반만 채운 단은 판정에서 빠지는 단이라 보지 않는다. stop_price_rate(윗줄
+    손절가율 칸 글)를 주면 그것이 빈 것도 같이 알린다(사용자 같은 날 "손절가율도 빈칸이면 알림
+    띄우고 실행 X") — 완전한 단이 있을 때만. 순수."""
+    def _empty(row: tuple[Any, ...], i: int) -> bool:
+        v = frac_of(str(row[i])) if len(row) > i else None
+        return v is None or v <= 0
+
+    bad: list[str] = []
+    complete = 0
+    for i, row in enumerate(rows):
+        if not row_complete(*row[:3]):
+            continue
+        complete += 1
+        names = [name for col, name in ((3, "목수률"), (4, "손절률")) if _empty(row, col)]
+        if names:
+            bad.append(f"{label}{i + 1} {'·'.join(names)}")
+    if stop_price_rate is not None and complete and _empty((stop_price_rate,), 0):
+        bad.append("손절가율")
+    if not bad:
+        return None
+    return f"{', '.join(bad)}을 입력하세요."
+
+
 def tiers_payload(rows: list[tuple[Any, ...]]) -> list[dict[str, Any]]:
     """표 입력 3행 → 코어 설정 dict 목록. 행 = (스프레드 %, 수량, 주문가격 %[, 목표수익률 %,
-    자동청산 bool]) — 목표수익률은 2026-11-17부터(옛 청산가 칸 자리, 양수 %; 0·빈칸은 없음)."""
+    손절률 %]) — 목표수익률은 2026-11-17부터(옛 청산가 칸 자리), 손절률은 2026-11-25부터(§4c,
+    옛 자동청산 체크 자리 — 체크는 폐지, 항상 자동청산). 둘 다 양수 %만(0·빈칸은 없음)."""
+
+    def _pos(row: tuple[Any, ...], i: int) -> float | None:
+        v = frac_of(str(row[i])) if len(row) > i else None
+        return v if v is not None and v > 0 else None
+
     out: list[dict[str, Any]] = []
     for row in rows:
         spread, qty, price = row[0], row[1], row[2]
-        target = frac_of(str(row[3])) if len(row) > 3 else None
-        if target is not None and target <= 0:
-            target = None
-        auto = bool(row[4]) if len(row) > 4 else False
         out.append({"spread": frac_of(spread), "qty": qty_of(qty), "price_spread": frac_of(price),
-                    "target_profit": target, "auto_exit": auto})
+                    "target_profit": _pos(row, 3), "stop_rate": _pos(row, 4)})
     return out
 
 
@@ -117,11 +146,14 @@ def settings_payload(u: Underlying, open_hms: str, start: str, end: str,
                      entries: list[tuple[Any, ...]],
                      exits: list[tuple[Any, ...]], hl_base_hms: str = "",
                      range_limit: str = "", sum5_qty: str = "", exclude_qty: str = "",
-                     min_spread: str = "") -> dict[str, Any]:
+                     min_spread: str = "", stop_price_rate: str = "") -> dict[str, Any]:
     """입력 → nxt_open_settings 명령 본문. HL 호가단위는 코어 공용 값(일반주문창에서만 바꿈).
     hl_base_hms·range_limit = 2026-10-29 추가 칸(빈 글 = 기본값 07:59:55·3%). sum5_qty·
     exclude_qty·min_spread = 2026-11-17 호가 필터 칸(§1a; 빈 글 = 없음(None) — 셋 다 필수라 코어가
-    실행 켜기를 거부한다)."""
+    실행 켜기를 거부한다). stop_price_rate = 2026-11-25 손절가율(§4c; 양수 %, 빈 글·0 = 없음)."""
+    stop_px = frac_of(stop_price_rate)
+    if stop_px is not None and stop_px <= 0:
+        stop_px = None
 
     def _f(text: str, default: float) -> float:
         try:
@@ -137,7 +169,7 @@ def settings_payload(u: Underlying, open_hms: str, start: str, end: str,
             "range_limit": (frac_of(range_limit) if frac_of(range_limit) is not None
                             else DEFAULT_RANGE_LIMIT),
             "sum5_qty": opt_qty_of(sum5_qty), "exclude_qty": opt_qty_of(exclude_qty),
-            "min_spread": frac_of(min_spread)}
+            "min_spread": frac_of(min_spread), "stop_price_rate": stop_px}
 
 
 def results_summary(results: list[dict[str, Any]]) -> str:
@@ -147,6 +179,11 @@ def results_summary(results: list[dict[str, Any]]) -> str:
         name = f"{'진입' if r.get('block') == 'entry' else '청산'}{int(r.get('index', 0)) + 1}"
         if r.get("auto"):  # 자동청산 주문(§4a, 2026-10-29) — "진입1청산 #124 100@1294.4"
             name += "청산"
+        if r.get("stop"):  # 손절 주문(§4c, 2026-11-25) — "진입1손절 #125 60@1320.1"
+            name += "손절"
+        if r.get("info"):  # 주문이 아닌 알림 줄(손절을 못 낸 사유·취소 실패) — 글 그대로
+            parts.append(f"{name} {r['info']}")
+            continue
         if r.get("order_id"):
             parts.append(f"{name} #{r['order_id']} {r.get('qty', '')}@{r.get('price', '')}")
         else:
@@ -206,7 +243,7 @@ def top_states(locked: bool) -> dict[str, str]:
     normal. 순수 — 화면은 이 표대로 config(state=…)만 한다."""
     plain = "disabled" if locked else "normal"
     return {"apply": plain, "ref": plain, "open": plain, "start": plain,
-            "end": plain, "hl_base": plain, "range": plain,
+            "end": plain, "hl_base": plain, "range": plain, "stop_px": plain,  # 11-25 손절가율
             "sum5": plain, "excl": plain, "min_sprd": plain}  # 11-17 호가 필터 줄도 같이
 
 
@@ -331,11 +368,12 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
     tbl = tk.Frame(root)
     tbl.grid(row=3, column=0, sticky="ew", padx=6, pady=(4, 0))
     # 목수률 = 목표수익률(주문가 옆 입력, 양수 % — 2026-11-17, 옛 청산가 자리; 헤더는 사용자 "줄여서
-    # 다른 칸과 폭을 맞추자")·자동청산(체크, 실행 버튼 왼쪽, 2026-10-29)
-    heads = ("Sprd", "수량", "주문가", "목수률", "역산가", "자동청산", "실행")  # Sprd = 체결쏴 표기
-    widths = (5, 6, 5, 5, 8, 3, 7)   # 입력칸 폭은 체결쏴 세트 행과 같게(5·6·5), 역산가 8(1,303.50)
-    head_w = (7, 7, 7, 7, 8, 8, 7)   # 헤더 폭이 곧 칸 폭(입력칸은 nsew로 채움 — 체결쏴와 같음)
-    col_px, col_auto, col_run = 4, 5, 6
+    # 다른 칸과 폭을 맞추자")·손절률(목수률 옆, 같은 크기 — 사용자 2026-11-25 §4c). 자동청산 체크
+    # 열은 2026-11-25 폐지(항상 자동청산)
+    heads = ("Sprd", "수량", "주문가", "목수률", "손절률", "역산가", "실행")  # Sprd = 체결쏴 표기
+    widths = (5, 6, 5, 5, 5, 8, 7)   # 입력칸 폭은 체결쏴 세트 행과 같게(5·6·5), 역산가 8(1,303.50)
+    head_w = (7, 7, 7, 7, 7, 8, 7)   # 헤더 폭이 곧 칸 폭(입력칸은 nsew로 채움 — 체결쏴와 같음)
+    col_px, col_run = 5, 6
     gap_col = len(heads)       # 두 세트 사이 빈 열
     w["px"] = {}
     w["rows"] = {}
@@ -367,9 +405,11 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
         for i in range(TIERS):
             r = 2 + i
             cells: dict[str, Any] = {}
-            # 목표수익률(exit_price 칸)은 양수만(사용자 2026-11-17) — 부호 없는 소수 검사
+            # 목표수익률(exit_price 칸)·손절률(stop 칸)은 양수만(사용자 2026-11-17·11-25) —
+            # 부호 없는 소수 검사
             for c, key, vc in ((0, "spread", vcmd_dec), (1, "qty", vcmd_qty),
-                               (2, "price", vcmd_dec), (3, "exit_price", vcmd_qty)):
+                               (2, "price", vcmd_dec), (3, "exit_price", vcmd_qty),
+                               (4, "stop", vcmd_qty)):
                 e = tk.Entry(tbl, width=widths[c], justify="right", validate="key",
                              validatecommand=vc, font=T.FONT_NUM_LG,
                              disabledforeground="black", disabledbackground="#f0f0f0")
@@ -383,25 +423,25 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
                            font=T.FONT_NUM_LG)
             lbl.grid(row=r, column=base + col_px, padx=1, pady=1, sticky="nsew")
             w["px"][(block, i)] = lbl
-            # 자동청산 체크(2026-10-29) — 값은 BooleanVar, 잠금은 위젯에
-            cells["auto"] = tk.BooleanVar(value=False)
-            cells["auto_w"] = tk.Checkbutton(tbl, variable=cells["auto"], padx=0, pady=0)
-            cells["auto_w"].grid(row=r, column=base + col_auto, padx=1, pady=1)
             tbl.grid_rowconfigure(r, minsize=row_h)
             w["rows"][(block, i)] = cells
-    # 환율 — 0행 오른쪽 끝(체결쏴처럼 작은 회색 글씨)
-    w["fx"] = tk.Label(tbl, text="환율 -", font=T.FONT_LABEL, fg="gray25", anchor="e")
-    # 청산 세트의 수량·주문가·역산가·실행 열 위에 걸쳐 오른쪽 정렬 — 빈 열 하나에만 두면 창을 안
-    # 넓힌 때 폭이 0이라 글이 잘린다(사용자 2026-10-21 "환율이 가려진다"). 늘어나는 빈 열은 걸치지
-    # 않는다 — 걸치면 창을 넓힐 때 환율이 오른쪽 끝으로 따라간다(사용자 2026-10-21 "위치 고정").
-    w["fx"].grid(row=0, column=gap_col + 2, columnspan=len(heads) - 1, sticky="e", padx=(0, 2))
-    # HL 기준가·한도(§4b-5 "HL기준 1,332.5 ↓1,292.5 ↑1,372.5") — 환율과 같은 글꼴·색. 코어가
-    # 기준시간에 잡은 기준가와 매도(↓)·매수(↑) 한도. 자리: 청산 세트 위 0행, 환율 왼쪽(수량~자동청산
-    # 열, 오른쪽 맞춤 — 사용자 2026-11-17 "HL 기준 수치를 환율 왼쪽으로"; 10-29 자리(진입 쪽 역산가~
-    # 실행)는 HL기준 입력 묶음이 쓴다)
+    # HL 기준가·한도(§4b-5 "HL기준 1,332.5 ↓1,292.5 ↑1,372.5")와 환율 — 청산 세트 위 0행, 같은 글꼴·
+    # 색(작은 회색), 기준가가 왼쪽·환율이 오른쪽(사용자 2026-11-17 "HL 기준 수치를 환율 왼쪽으로").
+    # **한 틀 안에 나란히** 둔다 — 따로 놓고 둘 다 오른쪽 맞춤하던 때는 글이 길어지면 기준가 글이
+    # '환율' 글자를 덮었다(사용자 2026-11-25 그림 "HL기준 812.1 ↓787.7 ↑836.4 1,340.00 (LS)").
+    # 나란히 두면 글이 길어져도 서로 덮지 않는다(가장 긴 글 "HL기준 1,332.5 ↓1,292.5 ↑1,372.5
+    # 환율 1,340.00 (하나고시)"도 수량~실행 열 안에 들어감 — 캡처 확인).
     exit_base = len(heads) + 1
-    w["base"] = tk.Label(tbl, text="HL기준 -", font=T.FONT_LABEL, fg="gray25", anchor="e")
-    w["base"].grid(row=0, column=exit_base + 1, columnspan=col_run - 1, sticky="e", padx=(0, 6))
+    stretch_col = 2 * len(heads) + 1
+    info = tk.Frame(tbl)
+    # 2026-11-25 사용자 "왼쪽 정렬이 되어 있네, 오른쪽 정렬로" → 수량~실행 열에 걸쳐 **오른쪽 맞춤**
+    # (실행 열 끝 — 진입 쪽 HL기준 입력 묶음과 같은 자리 규칙). 늘어나는 빈 열은 걸치지 않아 창을
+    # 넓혀도 자리가 안 움직인다
+    info.grid(row=0, column=exit_base + 1, columnspan=col_run, sticky="e", padx=(6, 2))
+    w["base"] = tk.Label(info, text="HL기준 -", font=T.FONT_LABEL, fg="gray25", anchor="w")
+    w["base"].pack(side="left", padx=(0, 8))
+    w["fx"] = tk.Label(info, text="환율 -", font=T.FONT_LABEL, fg="gray25", anchor="w")
+    w["fx"].pack(side="left")
     # HL기준시간·범위제한 입력(사용자 2026-10-29 추가 칸) — 2026-11-17 사용자 "HL기준과 범위를 진입
     # 모니터링 수치 오른쪽에 두고 필터 때문에 추가한 라인을 없애자" → 같은 날 "우측으로 붙이고": 표
     # 0행, 수량~실행 열에 오른쪽 맞춤(실행 열 끝). 윗줄 잠금에 포함(top_states). 시각 칸이 둘이라
@@ -419,7 +459,14 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
     w["range"].insert(0, f"{DEFAULT_RANGE_LIMIT * 100:g}")  # 기본값 3(%)
     w["range"].pack(side="left")
     tk.Label(hlf, text="%").pack(side="left", padx=(1, 0))
-    tbl.grid_columnconfigure(2 * len(heads) + 1, weight=1)  # 남는 폭은 여기로(입력칸은 안 늘어남)
+    # 손절가율(%) — HL기준·범위 옆(사용자 2026-11-25, §4c): 손절 주문가 = 체결평균가 × (1 ± 이 값).
+    # 종목 하나(모든 단이 같이 씀), 양수만. 윗줄 잠금에 포함.
+    tk.Label(hlf, text="손절가율", fg="gray25", font=T.FONT_LABEL).pack(side="left", padx=(6, 2))
+    w["stop_px"] = tk.Entry(hlf, width=4, justify="right", validate="key",
+                            validatecommand=vcmd_qty, font=T.FONT_NUM_LG)
+    w["stop_px"].pack(side="left")
+    tk.Label(hlf, text="%").pack(side="left", padx=(1, 0))
+    tbl.grid_columnconfigure(stretch_col, weight=1)  # 남는 폭은 여기로(입력칸은 안 늘어남)
 
     # ===== 상태줄: 창 상태 + 명령 결과 =====
     # width=1 + 가로 채움 — 긴 글이 창을 넓히지 않게(주문 리스트 상태줄과 같음, 사용자 2026-10-20)
@@ -442,14 +489,15 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
     def rows_of(block: str) -> list[tuple[Any, ...]]:
         return [(w["rows"][(block, i)]["spread"].get(), w["rows"][(block, i)]["qty"].get(),
                  w["rows"][(block, i)]["price"].get(), w["rows"][(block, i)]["exit_price"].get(),
-                 bool(w["rows"][(block, i)]["auto"].get())) for i in range(TIERS)]
+                 w["rows"][(block, i)]["stop"].get()) for i in range(TIERS)]
 
     def payload_of(u: Underlying) -> dict[str, Any]:
         return settings_payload(u, w["open"].get(), w["start"].get(), w["end"].get(),
                                 rows_of("entry"), rows_of("exit"),
                                 hl_base_hms=w["hl_base"].get(), range_limit=w["range"].get(),
                                 sum5_qty=w["sum5"].get(), exclude_qty=w["excl"].get(),
-                                min_spread=w["min_sprd"].get())
+                                min_spread=w["min_sprd"].get(),
+                                stop_price_rate=w["stop_px"].get())
 
     ref_sent = {"qty": -1}
 
@@ -508,7 +556,7 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
             complete = row_complete(cells["spread"].get(), cells["qty"].get(),
                                     cells["price"].get())
             lock = row_locked(on, complete, (block, i) in w["fired"])
-            for key in ("spread", "qty", "price", "exit_price", "auto_w"):
+            for key in ("spread", "qty", "price", "exit_price", "stop"):
                 cells[key].config(state="disabled" if lock else "normal")
 
     def toggle_run(block: str) -> None:
@@ -525,6 +573,13 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
             # 알림창은 부모 창 가운데(ui_dialog, 사용자 2026-10-26) — tk messagebox는 모니터 가운데
             show_message(root, "NXT 개장 매매", f"{label} 세트에 완전한 단이 없습니다.\n"
                          "Sprd·수량·주문가를 다 채운 단이 하나는 있어야 켤 수 있습니다.")
+            return
+        missing = (missing_rates_text(rows_of(block), label, w["stop_px"].get())
+                   if value else None)
+        if missing:
+            # 완전한 단의 목수률·손절률이나 윗줄 손절가율이 비면 알리고 켜지 않는다(사용자 11-25)
+            set_status(f"{label} 켬 거부: {missing}", err=True)
+            show_message(root, "NXT 개장 매매", missing)
             return
         if value:
             save_current()  # 켤 때 입력값부터 코어에
@@ -568,7 +623,8 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
                          ("range", f"{float(st.get('range_limit', DEFAULT_RANGE_LIMIT)) * 100:g}"),
                          ("sum5", opt_qty_text(st.get("sum5_qty"))),  # 11-17 호가 필터 줄
                          ("excl", opt_qty_text(st.get("exclude_qty"))),  # 0은 "0", 없음은 빈칸
-                         ("min_sprd", pct_text(st.get("min_spread")))):
+                         ("min_sprd", pct_text(st.get("min_spread"))),
+                         ("stop_px", pct_text(st.get("stop_price_rate")))):  # 11-25 손절가율
             set_entry(w[key], str(val))
         for block, key in (("entry", "entries"), ("exit", "exits")):
             tiers = list(st.get(key) or [])
@@ -578,9 +634,9 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
                 for ck, val in (("spread", pct_text(t.get("spread"))),
                                 ("qty", qty_text(t.get("qty"))),
                                 ("price", pct_text(t.get("price_spread"))),
-                                ("exit_price", pct_text(t.get("target_profit")))):
+                                ("exit_price", pct_text(t.get("target_profit"))),
+                                ("stop", pct_text(t.get("stop_rate")))):
                     set_entry(cells[ck], val)
-                cells["auto"].set(t.get("auto_exit") is True)
         cur["loaded"] = True
 
     def on_under_change(_e: object = None) -> None:

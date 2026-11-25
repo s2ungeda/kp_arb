@@ -6,6 +6,7 @@ p ÷ 10,000 = bp. 순수 로직은 hl_block_fees.py, 여기는 네트워크·파
 개발은 tools/hl_block_fees.py(.bat), 배포판은 ``meme-core.exe blockfees``(block_fees.bat).
 
 사용: blockfees <YYYY-MM-DD | A..B> <HH:MM:SS> [초=2] [--me 0x주소] [--ours | --coin a,b] [--who]
+        [--all] [--around N] [--nopath]
   날짜 범위(A..B)는 평일마다 같은 시각으로 돌리고 끝에 날짜별 IOC 수수료 분포 표를
   hl_block_fees_<첫날>-<끝날>_<시각>.txt로 남긴다(내 주문 위치는 안 봄 — 2026-11-18).
   --me    내 주소(없으면 키링 HL_ACCOUNT_ADDRESS). 시각은 이 PC 시간대.
@@ -13,7 +14,9 @@ p ÷ 10,000 = bp. 순수 로직은 hl_block_fees.py, 여기는 네트워크·파
   --who   주소별 행동(메이커형(LP)/테이커형, 종류별 건수, 취소, 낸 수수료). 신원은 체인에 없다.
   체결 순서: 내 주문이 든 블록과 그 앞뒤 블록에서, 같은 종목에 IOC·GTC 주문을 낸 주소들의 체결을 HL
     공개 API로 조회해(주소당 한 번, 3초 간격, 30개까지) 누가 얼마에 체결됐는지 블록 순서대로 보여
-    준다. 코어와 같은 IP의 요청 한도를 같이 쓴다.
+    준다. 체결된 주문과 내 주문만 한 줄씩, 체결 없는 주문은 건수만. 코어와 같은 IP의 요청 한도를
+    같이 쓴다.
+  --all       체결 없는 주문까지 주문마다 한 줄씩 보여 준다.
   --around N  앞뒤로 볼 블록 수(기본 1, 0~10; 조사 구간 안에서 받은 블록만).
   --nopath    체결 순서를 뽑지 않는다(다른 주소 체결 조회 없음).
 탐색기 한도: 오래된 블록은 **하루 100블록**(IP당, 실측 2026-11-18 "More than 100 archived blocks
@@ -46,8 +49,8 @@ from .hl_block_fees import (
     format_block_line,
     format_day_table,
     format_fill,
+    format_path_block,
     format_path_flow,
-    format_path_row,
     format_path_summary,
     format_positions,
     format_send_book,
@@ -195,7 +198,8 @@ def user_fills(user: str, t0: int, t1: int) -> list[dict[str, Any]] | None:
 
 
 def fill_path_lines(blocks: dict[int, dict[str, Any]], my_heights: list[int], me: str,
-                    names: dict[int, str], around: int = PATH_AROUND) -> list[str]:
+                    names: dict[int, str], around: int = PATH_AROUND,
+                    show_all: bool = False) -> list[str]:
     """"블록 안 체결 순서" 줄들(DESIGN-hl-priority-fee §9). blocks = 조사 구간에서 받은 블록 원문
     전부, my_heights = 내 주문이 든 블록. 내 블록과 그 앞뒤 around개 블록(받아 둔 것만 — 더 받지
     않는다)에서, 내가 주문한 종목에 즉시 체결될 수 있는 주문을 낸 주소들의 체결을 조회해(주소당 한
@@ -241,7 +245,8 @@ def fill_path_lines(blocks: dict[int, dict[str, Any]], my_heights: list[int], me
             fills = got.get(o.user)
             fs = tx_fills(fills, coin).get(o.txh) if fills is not None else None
             rows.append((o, fs, o.user == me_l, fills is None))  # None = 조회 실패·상한 밖
-            lines.append("  " + format_path_row(rows[-1]))
+        for line in format_path_block(rows, show_all):  # 체결된 주문·내 주문만(--all이면 전부)
+            lines.append("  " + line)
         if not orders:
             lines.append("  (이 종목의 IOC·GTC 주문 없음)")
         for line in format_path_summary(rows):
@@ -253,7 +258,7 @@ def fill_path_lines(blocks: dict[int, dict[str, Any]], my_heights: list[int], me
         lines.append("  " + line)
     if len(others) > PATH_MAX_USERS:
         lines.append(f"  (주소 {len(others)}개 중 {PATH_MAX_USERS}개만 조회 — 나머지는 "
-                     "'체결 조회 실패'로 표시)")
+                     "'체결 조회 실패'로 셈)")
     return lines
 
 
@@ -274,7 +279,7 @@ def default_me() -> str | None:
 
 def run(start: datetime, seconds: float, me: str | None, out: TextIO,
         coins: tuple[str, ...] = (), who: bool = False, path: bool = True,
-        around: int = PATH_AROUND) -> DayRow:
+        around: int = PATH_AROUND, show_all: bool = False) -> DayRow:
     """한 구간 조사 → 화면·파일에 찍고, 날짜별 표용 IOC 합계 한 줄(DayRow)을 돌려준다."""
     def say(line: str = "") -> None:
         print(line, flush=True)
@@ -394,7 +399,7 @@ def run(start: datetime, seconds: float, me: str | None, out: TextIO,
             say()
             say("블록 안 체결 순서를 뽑는 중 — 같은 종목 주문을 낸 주소들의 체결을 조회"
                 "(HL 공개 API, --nopath 로 끔)")
-            for line in fill_path_lines(raw_blocks, my_heights, me, names, around):
+            for line in fill_path_lines(raw_blocks, my_heights, me, names, around, show_all):
                 say(line)
     elif me:
         say()
@@ -488,6 +493,9 @@ def main(argv: list[str]) -> int:
     path = "--nopath" not in args  # 블록 안 체결 순서(§9) — 다른 주소 체결 조회를 끄는 스위치
     if not path:
         args.remove("--nopath")
+    show_all = "--all" in args  # 체결 없는 주문까지 한 줄씩(기본은 체결된 주문·내 주문만)
+    if show_all:
+        args.remove("--all")
     around = PATH_AROUND
     if "--around" in args:  # 내 주문 블록의 앞뒤 몇 블록까지 체결 순서를 볼지(§9)
         i = args.index("--around")
@@ -523,7 +531,7 @@ def main(argv: list[str]) -> int:
         print(f"결과 파일: {out_path}", flush=True)
         with open(out_path, "w", encoding="utf-8") as out:
             try:
-                rows.append(run(start, seconds, me, out, coins, who, path, around))
+                rows.append(run(start, seconds, me, out, coins, who, path, around, show_all))
             except Exception as exc:  # noqa: BLE001 - 화면에 원인을 보여 주고(여러 날이면 다음 날로)
                 why = str(exc) if isinstance(exc, ExplorerError) else f"{type(exc).__name__}: {exc}"
                 msg = f"실패: {why}"

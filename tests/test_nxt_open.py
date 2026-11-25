@@ -17,6 +17,7 @@ from kp_arb.nxt_open import (
     disparity,
     filter_quote,
     filter_settings_error,
+    floor_qty,
     hl_current,
     hotime_text,
     judge,
@@ -29,6 +30,9 @@ from kp_arb.nxt_open import (
     run_block_error,
     screen_from_dict,
     settings_from_dict,
+    stop_price,
+    stop_settings_error,
+    stop_triggered,
     t0_verdict,
     window_state,
 )
@@ -154,18 +158,33 @@ def test_settings_roundtrip_and_validation() -> None:
     assert back.entries[0] == Tier(0.012, 100, 0.009) and back.exits[2] == Tier(-0.010, 100, -0.008)
     assert back.run_entry is False and back.run_exit is False  # 실행은 복원 안 함
     # 2026-10-29 추가 칸(저장·복원만): HL기준시간·범위제한, 단의 목표수익률(11-17, 옛 청산가 자리)·
-    # 자동청산
+    # 손절률(11-25, 옛 자동청산 체크 자리 — 체크는 폐지)·종목의 손절가율
     st.hl_base_hms, st.range_limit = "07:59:55", 0.03
-    st.entries[0] = Tier(0.012, 100, 0.009, 0.005, True)
+    st.entries[0] = Tier(0.012, 100, 0.009, 0.005, 0.01)
+    st.stop_price_rate = 0.015
     back2 = settings_from_dict(asdict(st))
     assert (back2.hl_base_hms, back2.range_limit) == ("07:59:55", 0.03)
-    assert back2.entries[0] == Tier(0.012, 100, 0.009, 0.005, True)
-    assert back2.entries[1] == Tier(0.010, 100, 0.007) and back2.entries[1].auto_exit is False
-    # 옛 청산가 키(exit_price_spread)·0 이하 목표수익률은 복원 안 함(뜻이 다름, 양수만)
+    assert back2.entries[0] == Tier(0.012, 100, 0.009, 0.005, 0.01)
+    assert back2.entries[1] == Tier(0.010, 100, 0.007) and back2.entries[1].stop_rate is None
+    assert back2.stop_price_rate == 0.015 and NxtOpenSettings().stop_price_rate is None
+    # 옛 청산가 키(exit_price_spread)·0 이하 목표수익률·손절률은 복원 안 함(뜻이 다름, 양수만).
+    # 옛 자동청산 체크(auto_exit)·참/거짓 값은 읽지 않는다
     old = settings_from_dict({"entries": [{"spread": 0.01, "qty": 1, "price_spread": 0.0,
-                                           "exit_price_spread": -0.002, "auto_exit": True},
-                                          {"target_profit": -0.001}, {"target_profit": 0}]})
+                                           "exit_price_spread": -0.002, "auto_exit": True,
+                                           "stop_rate": True},
+                                          {"target_profit": -0.001, "stop_rate": -0.01},
+                                          {"target_profit": 0, "stop_rate": 0}],
+                              "stop_price_rate": 0})
     assert [t.target_profit for t in old.entries] == [None, None, None]
+    assert [t.stop_rate for t in old.entries] == [None, None, None]
+    assert old.stop_price_rate is None and not hasattr(old.entries[0], "auto_exit")
+    st5 = NxtOpenSettings()
+    assert apply_settings(st5, {"stop_price_rate": 0.012, "exits": [
+        {"spread": -0.004, "qty": 1, "price_spread": -0.002, "stop_rate": 0.008}]}) == []
+    assert st5.stop_price_rate == 0.012 and st5.exits[0].stop_rate == 0.008
+    assert apply_settings(st5, {"stop_price_rate": -0.01}) == ["손절가율은 양수만"]
+    assert apply_settings(st5, {"entries": [{"stop_rate": -0.01}]}) == ["손절률은 양수만"]
+    assert apply_settings(st5, {"stop_price_rate": None}) == [] and st5.stop_price_rate is None
     # 11-17 호가 필터 칸(저장·복원만): 5호가합·호가제외수량(0 이상)·최소호가스프레드(양수, 비우면
     # 없음)
     st.sum5_qty, st.exclude_qty, st.min_spread = 1000.0, 30.0, 0.003
@@ -229,7 +248,7 @@ def test_settings_roundtrip_and_validation() -> None:
 def test_run_guard_needs_one_complete_tier_only() -> None:
     # 사용자 2026-10-21 "제대로 된 입력이 2세트뿐이면 2세트만 잠그자" — 반만 채운 단은 거부 사유가
     # 아니라 판정에서 빠지는 단. 유효한 단이 하나도 없을 때만 "단 없음"
-    full, empty = Tier(0.002, 1, -0.005), Tier()
+    full, empty = Tier(0.002, 1, -0.005, 0.001, 0.01), Tier()
     assert run_block_error([full, empty, empty], "진입") is None
     assert run_block_error([Tier(0.002, 0, -0.005), full, empty], "진입") is None
     assert run_block_error([empty, empty, empty], "진입") == "진입 단 없음"
@@ -237,22 +256,71 @@ def test_run_guard_needs_one_complete_tier_only() -> None:
         "청산 단 없음")
     assert Tier(0.002, 0, None).missing() == ["수량", "주문가"] and empty.missing() == [
         "Sprd", "수량", "주문가"]
-    # 자동청산 체크 단은 목표수익률도 있어야 켠다(§4a-5, 사용자 2026-10-29 확인 4; 11-17 청산가→
-    # 목표수익률)
-    assert run_block_error([full, Tier(0.002, 1, -0.005, None, True)], "진입") == (
-        "진입2 자동청산 단 목표수익률 없음")
-    assert run_block_error([Tier(0.002, 1, -0.005, 0.001, True)], "진입") is None
-    assert run_block_error([Tier(0.002, 0, -0.005, None, True), full], "진입") is None  # 무효 단
+    # 항상 자동청산(§4c-1, 사용자 2026-11-25 답 7 "가") — 완전한 단은 목수률(목표수익률)이 있어야
+    # 켠다(체크 열 폐지). 손절률도 필수(§4c-13, 사용자 같은 날 "목수율, 손절율 빈칸이면 … 실행
+    # X"). 반만 채운 단은 그대로 판정에서 빠질 뿐
+    assert run_block_error([full, Tier(0.002, 1, -0.005)], "진입") == "진입2 목수률 없음"
+    assert run_block_error([full, Tier(0.002, 1, -0.005, 0.001)], "진입") == "진입2 손절률 없음"
+    assert run_block_error([Tier(0.002, 1, -0.005, None, 0.01)], "청산") == "청산1 목수률 없음"
+    assert run_block_error([Tier(0.002, 1, -0.005, 0.001, 0.01)], "진입") is None
+    assert run_block_error([Tier(0.002, 0, -0.005), full], "진입") is None  # 무효 단
+    # 손절률을 적은 완전한 단이 있는데 손절가율(종목 하나)이 비면 거부(§4c-2)
+    st = NxtOpenSettings()
+    assert stop_settings_error(st) is None                      # 완전한 단 없음
+    st.exits[0] = Tier(-0.004, 1, -0.002, 0.001, 0.01)
+    assert stop_settings_error(st) == "손절가율 없음"
+    st.stop_price_rate = 0.012
+    assert stop_settings_error(st) is None
+    st.stop_price_rate, st.exits[0] = None, Tier(-0.004, 0, -0.002, 0.001, 0.01)  # 무효 단
+    assert stop_settings_error(st) is None
+
+
+def test_stop_rules_pure() -> None:
+    # §4c(사용자 2026-11-25): 진입(HL매도) 단의 손절 = 매수 — HL 현재가 ≥ 평균가 × (1 + 손절률),
+    # 주문가 = 평균가 × (1 + 손절률 + 손절가율) 올림(§4c-13 — 손절가율은 조건값에서 더 얹는 폭,
+    # 둘 중 누가 큰지는 상관없음). 청산(HL매수) 단은 대칭(매도, 내림)
+    assert stop_triggered(Side.BUY, 1300.0, 0.01, 1313.0)        # 1313 = 1300 × 1.01 (등호 포함)
+    assert not stop_triggered(Side.BUY, 1300.0, 0.01, 1312.9)
+    assert stop_triggered(Side.SELL, 1300.0, 0.01, 1287.0)       # 1287 = 1300 × 0.99
+    assert not stop_triggered(Side.SELL, 1300.0, 0.01, 1287.1)
+    for avg, rate, now in ((None, 0.01, 1400.0), (1300.0, None, 1400.0), (1300.0, 0.01, None),
+                           (0.0, 0.01, 1400.0), (1300.0, 0.0, 1400.0)):
+        assert not stop_triggered(Side.BUY, avg, rate, now)
+    assert stop_price(1304.4, 0.01, 0.012, Side.BUY, None) == 1333.1   # × 1.022 = 1333.0968 올림
+    assert stop_price(1304.4, 0.01, 0.012, Side.SELL, None) == 1275.7  # × 0.978 = 1275.7032 내림
+    assert stop_price(1304.4, 0.012, 0.01, Side.BUY, None) == 1333.1   # 누가 크든 합이 같으면 같다
+    assert stop_price(0.0, 0.01, 0.012, Side.BUY, None) is None
+    assert stop_price(1304.4, 0.01, 0.0, Side.BUY, None) is None
+    assert stop_price(1304.4, 0.0, 0.012, Side.BUY, None) is None
+    # 수량 C = A − B, HL 수량 소수 자리로 내림(올리면 가진 것보다 많이 닫는다)
+    ae = AutoExit("O1", "entry", 0, Side.BUY, 100.0, 0.002, stop_rate=0.01)
+    ae.add_fill("f1", 60.0, 1300.0)
+    assert ae.open_qty() == 60.0
+    ae.add_tp_fill("t1", 25.5)
+    ae.add_tp_fill("t1", 25.5)                                   # 같은 체결번호는 한 번
+    assert ae.tp_filled == 25.5 and ae.open_qty() == 34.5
+    assert floor_qty(34.56, 1) == 34.5 and floor_qty(34.56, None) == 34.56
+    assert floor_qty(0.1 + 0.2, 1) == 0.3 and floor_qty(0.04, 1) == 0.0
+    ae.add_tp_fill("t2", 99.0)
+    assert ae.open_qty() == 0.0                                  # 0 미만은 0
+    # 부분 체결 합의 부동소수 찌꺼기(실측 11-25: 0.086 + 0.714 → 0.7999999999999999)는 0으로
+    dust = AutoExit("O9", "entry", 1, Side.BUY, 0.8, 0.001, stop_rate=0.001)
+    dust.add_fill("f", 0.8, 128.18)
+    dust.add_tp_fill("t1", 0.086)
+    dust.add_tp_fill("t2", 0.714)
+    assert dust.tp_filled != 0.8 and dust.open_qty() == 0.0
 
 
 def test_auto_exit_and_range_block_pure() -> None:
-    # §4a: 판정 결과(Plan)에 체크+목표수익률 있는 단만 목표수익률이 실린다; 반대 방향; 체결 누적
+    # §4a: 판정 결과(Plan)에 그 단의 목표수익률·손절률이 실린다(11-25 체크 폐지 — 목수률이 있으면
+    # 항상); 반대 방향; 체결 누적
     st = NxtOpenSettings()
     st.run_entry = True
-    st.entries = [Tier(0.010, 100, 0.009, 0.002, True), Tier(0.008, 50, 0.007, 0.001, False),
-                  Tier(0.006, 10, 0.005, None, True)]
+    st.entries = [Tier(0.010, 100, 0.009, 0.002, 0.01), Tier(0.008, 50, 0.007, 0.001),
+                  Tier(0.006, 10, 0.005)]
     plans = judge(0.012, None, st)
-    assert [p.target_profit for p in plans] == [0.002, None, None]
+    assert [p.target_profit for p in plans] == [0.002, 0.001, None]
+    assert [p.stop_rate for p in plans] == [0.01, None, None]
     assert opposite(Side.SELL) is Side.BUY and opposite(Side.BUY) is Side.SELL
     ae = AutoExit("O1", "entry", 0, Side.BUY, 100.0, 0.002)
     assert ae.avg_price() is None
