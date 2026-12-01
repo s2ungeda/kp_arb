@@ -53,7 +53,7 @@ from .domain.enums import Account, Block, Instrument, OrderType, Side, Underlyin
 from .domain.models import InstrumentInfo, OrderIntent, PriceLimits, Quote
 from .gateways.base import PlaceResult
 from .gateways.ls import MarketClosedError, OrderGoneError
-from .gateways.ls_tr import RestTimeoutError
+from .gateways.ls_tr import OrderResultUnknownError, RestTimeoutError
 from .hl_merge import merge_active_dict, merge_tick_options
 from .hl_price import hl_round_price
 from .logs import attach_daily_file
@@ -697,7 +697,9 @@ class AutoMEngine:
             # 응답 없음은 거부가 아니다 — LS가 접수했을 수 있어 재발주하면 두 장(실증 09-16 #3326).
             # 쌍이 맞는 게 최우선이라 **바로 세트 중지**(사용자 확정 2026-09-16). 사람이 LS
             # 미체결·잔고를 확인해 정리한 뒤 해제.
-            reason = (f"선주문 응답 없음(타임아웃) — LS에 접수됐을 수 있음, 미체결·잔고 확인 뒤 "
+            # 주문번호 없는 응답(LS 서버 오류 등, 2026-11-27 00009)도 같은 길 — 문구만 가른다
+            what = "주문번호 없는 응답" if isinstance(exc, OrderResultUnknownError) else "타임아웃"
+            reason = (f"선주문 응답 없음({what}) — LS에 접수됐을 수 있음, 미체결·잔고 확인 뒤 "
                       f"해제: {reject_reason_text(str(exc))}")
             self._log.error("[자동M] %s 선주문 응답 없음 %s → 세트 중지 — %s",
                             u.value, self._tag(u, index, block, reverse), exc)

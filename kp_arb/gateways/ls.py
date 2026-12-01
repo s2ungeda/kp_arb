@@ -27,6 +27,7 @@ from ..order_book import OrderStatus, TrackedOrder
 from ..routing import account_for
 from .base import LSGateway, placed_at_from_hhmmss, placed_epoch_from_hhmmss
 from .ls_tr import (
+    OrderResultUnknownError,
     RateLimitError,
     RestError,
     RestResponse,
@@ -271,7 +272,13 @@ class LSApiGateway(LSGateway):
             tr_cd, path = self.FUTURE_CANCEL_TR, self.FUTURE_PATH
             body = self._future_cancel_body(ctx, qty)
         resp = await self._rest_for(ctx.account).request(tr_cd, body, path=path)
+        # 취소도 접수되면 취소 주문번호가 온다(Res OutBlock2.OrdNo) — 칸은 있는데 비었으면 결과
+        # 모름. 칸 자체가 없는 응답은 예전처럼 코드로만 본다(없는 칸을 실패로 읽어 취소를 되풀이
+        # 보내는 쪽이 더 위험)
         self._check_ok(resp, tr_cd)
+        block = resp.body.get(f"{tr_cd}OutBlock2")
+        if isinstance(block, dict) and "OrdNo" in block:
+            self._parse_order_id(resp, tr_cd)
         order_log.order_canceled(Venue.LS, order_id)
 
     async def get_positions(self, account: Account) -> Sequence[Position]:
@@ -909,6 +916,13 @@ class LSApiGateway(LSGateway):
         for key in (f"{tr_cd}OutBlock2", f"{tr_cd}OutBlock"):
             block = resp.body.get(key)
             if isinstance(block, dict) and "OrdNo" in block:
-                return str(block["OrdNo"])
+                order_id = str(block["OrdNo"]).strip()
+                if order_id.lstrip("0") == "":
+                    # 코드는 성공(00…)인데 주문번호가 비었거나 0 — 접수로 보지 않는다(결과 모름).
+                    # 운영 2026-11-27: 00009 "server down error"가 성공으로 읽혀 번호 없는 주문 등록
+                    raise OrderResultUnknownError(
+                        f"{tr_cd} 응답에 주문번호 없음 — 결과 모름(재전송 안 함), LS 미체결 확인: "
+                        f"rsp_cd={resp.body.get('rsp_cd')} {resp.body.get('rsp_msg')}")
+                return order_id
         # 응답 형식 파악용으로 본문을 그대로 남긴다(정정 등 미실측 TR의 실제 형식 확인).
         raise RestError(f"order id missing in {tr_cd} response: {resp.body}")

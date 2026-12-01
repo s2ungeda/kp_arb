@@ -126,6 +126,12 @@ class FakeSystem:
             from kp_arb.gateways.ls_tr import RestTimeoutError
 
             raise RestTimeoutError("REST CFOAT00100 응답 없음: TimeoutError")
+        if getattr(self, "unknown_pre", False) and intent.instrument is SF:  # 번호 없는 응답 흉내
+            from kp_arb.gateways.ls_tr import OrderResultUnknownError
+
+            raise OrderResultUnknownError(
+                "CFOAT00100 응답에 주문번호 없음 — 결과 모름(재전송 안 함), LS 미체결 확인: "
+                "rsp_cd=00009 [29] server down error(TPESVRDOWN)")
         self._ids += 1
         oid = f"O{self._ids}"
         self.placed.append(intent)
@@ -1364,6 +1370,25 @@ async def test_pre_order_timeout_halts_the_set_without_reorder() -> None:
     row = eng.live_snapshot()[U.value]["sets"][0]["entry"]
     assert row["status"] == "halted" and "타임아웃" in row["halt_reason"]
     assert "미체결·잔고 확인" in row["halt_reason"]
+
+
+async def test_pre_order_without_order_number_halts_the_set() -> None:
+    # 운영 2026-11-27 09:38:34: LS가 `00009 server down error`·주문번호 빈 응답을 줬는데 접수로 읽혀
+    # 번호 ""인 선주문이 걸린 것으로 남고 세트가 "취소 확인 대기"에 종일 갇혔다. 이제 게이트웨이가
+    # 결과 모름(OrderResultUnknownError)으로 올리고, 세트는 응답 없음과 같은 길 — 바로 중지.
+    eng, sys_, state = _engine()
+    sys_.unknown_pre = True
+    await _autom_command(eng, state, {**RUN, "set": 0, "block": "entry", "value": True})
+    eng.tick(datetime(2026, 9, 4, 10, 0, 0), 100.0)
+    await _settle()
+    s = state.autom.book(U).sets[0]
+    assert s.entry.status is LegStatus.HALTED and not s.entry.running
+    assert s.entry.pre_order_id in (None, "")  # 번호 없는 선주문을 붙들지 않는다
+    assert "주문번호 없는 응답" in s.entry.halt_reason and "미체결·잔고 확인" in s.entry.halt_reason
+    assert sys_.placed == []
+    eng.tick(datetime(2026, 9, 4, 10, 0, 1), 101.0)
+    await _settle()
+    assert s.entry.status is LegStatus.HALTED and sys_.placed == []  # 재발주 없음
 
 
 async def test_set_halt_pushes_alert_once() -> None:

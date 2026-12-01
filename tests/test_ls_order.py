@@ -12,7 +12,12 @@ from kp_arb.gateways.ls import (
     OrderGoneError,
     is_market_closed_reject,
 )
-from kp_arb.gateways.ls_tr import RestError, RestResponse
+from kp_arb.gateways.ls_tr import (
+    OrderResultUnknownError,
+    RestError,
+    RestResponse,
+    RestTimeoutError,
+)
 from kp_arb.routing import account_for
 
 BASE_URL = "https://openapi.ls-sec.co.kr:8080"
@@ -433,6 +438,69 @@ async def test_amend_links_to_original() -> None:
     assert blk["OrgOrdNo"] == int(oid)
     assert blk["OrdQty"] == 5
     assert blk["OrdPrc"] == 71_000
+
+
+class ServerDownTransport:
+    """운영 실측 2026-11-27 09:38:34 — CFOAT00100이 3.4초 뒤 `00009 server down error`와 전 칸 빈
+    값으로 돌아온 응답. `fail_after`번째 요청부터 그 응답(그 전은 정상 접수)."""
+
+    def __init__(self, fail_after: int = 0, ord_no: str = "") -> None:
+        self.calls = 0
+        self.fail_after = fail_after
+        self.ord_no = ord_no
+
+    async def request(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: dict[str, Any] | None,
+    ) -> RestResponse:
+        self.calls += 1
+        tr = headers["tr_cd"]
+        if self.calls <= self.fail_after:
+            return RestResponse(status_code=200, body={
+                "rsp_cd": "00040", "rsp_msg": "매수 주문이 완료되었습니다.",
+                f"{tr}OutBlock2": {"OrdNo": "6141"}})
+        return RestResponse(status_code=200, body={
+            "rsp_cd": "00009", "rsp_msg": "[29] server down error(TPESVRDOWN)",
+            f"{tr}OutBlock1": {"RecCnt": "", "OrdQty": ""},
+            f"{tr}OutBlock2": {"RecCnt": "", "OrdNo": self.ord_no, "IsuNm": ""}})
+
+
+async def test_place_without_order_number_is_unknown_result() -> None:
+    # 코드가 "00"으로 시작해도 주문번호가 비면 접수가 아니다 — 결과 모름(재전송 금지 갈래)이고
+    # 게이트웨이가 번호 ""인 주문 문맥을 남기지 않는다(운영 11-27: 장부에 번호 없는 주문 등록).
+    transport = ServerDownTransport()
+    gw = _gateway(transport, futures_symbols={Underlying.SAMSUNG: "A506C000"})
+    with pytest.raises(OrderResultUnknownError, match="TPESVRDOWN"):
+        await gw.place_order(_intent(Instrument.KR_STOCK_FUTURE))
+    assert transport.calls == 1  # 다시 보내지 않는다
+    assert gw._orders == {}
+    with pytest.raises(RestTimeoutError):  # 호출부는 응답 없음과 같은 길로 받는다
+        await gw.place_order(_intent(Instrument.KR_STOCK))
+
+
+async def test_place_with_zero_order_number_is_unknown_result() -> None:
+    gw = _gateway(ServerDownTransport(ord_no="0"))
+    with pytest.raises(OrderResultUnknownError):
+        await gw.place_order(_intent(Instrument.KR_STOCK))
+
+
+async def test_cancel_without_order_number_is_unknown_result() -> None:
+    # 취소도 접수되면 취소 주문번호가 온다 — 비면 "취소됨"으로 적지 않고 결과 모름
+    transport = ServerDownTransport(fail_after=1)
+    gw = _gateway(transport)
+    oid = await gw.place_order(_intent(Instrument.KR_STOCK))
+    with pytest.raises(OrderResultUnknownError):
+        await gw.cancel_order(oid)
+    assert transport.calls == 2
+
+
+async def test_fx_futures_without_order_number_is_unknown_result() -> None:
+    gw = _gateway(ServerDownTransport())
+    with pytest.raises(OrderResultUnknownError):
+        await gw.place_fx_futures("A756C000", Side.BUY, 20, 1339.0)
 
 
 async def test_cancel_unknown_order_raises() -> None:

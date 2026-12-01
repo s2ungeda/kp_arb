@@ -53,6 +53,13 @@ class RestTimeoutError(RestError):
     첫 요청은 #3326으로 접수돼 체결됐는데 코어가 몰라 헤지 없이 SF 1계약이 팔림)."""
 
 
+class OrderResultUnknownError(RestTimeoutError):
+    """주문 TR이 응답은 왔는데 주문번호가 없다 — 접수됐는지 알 수 없다(결과 모름, 재전송 금지).
+    실증 2026-11-27 09:38:34: CFOAT00100이 `rsp_cd 00009 "[29] server down error(TPESVRDOWN)"`·전 칸
+    빈 값으로 돌아왔는데 코드가 `00`으로 시작해 성공으로 읽혀 주문번호 ""인 주문이 장부에 남았다
+    (DESIGN-ls-xing §2.1). 호출부는 응답 없음(RestTimeoutError)과 같은 길로 받는다."""
+
+
 # 주문 TR(신규·정정·취소) — LS 이름 규칙: 주식 CSPAT*, 선물옵션 CFOAT*
 # ("AT" = 주문, "AQ/BQ" = 조회).
 # 이 TR은 전송 실패·시간 초과에도 **재전송 금지**(주문이 두 장 될 수 있다) → RestTimeoutError.
