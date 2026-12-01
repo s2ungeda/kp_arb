@@ -39,10 +39,20 @@ def test_settings_payload_from_inputs() -> None:
         exits=[("-0.4", "100", "-0.2"), ("", "", ""), ("", "", "")])
     assert body["cmd"] == "nxt_open_settings" and body["underlying"] == "sk_hynix"
     assert body["open_hms"] == "08:00:00" and (body["start_s"], body["end_s"]) == (0.5, 5.0)
+    # 2026-12-01(§4d): Dly(초)·'손절' 체크가 단에 붙는다 — 옛 모양의 행(3~5칸)은 Dly 없음·손절 켬
     assert body["entries"][0] == {"spread": 0.012, "qty": 100, "price_spread": 0.009,
-                                  "target_profit": None, "stop_rate": None}
+                                  "target_profit": None, "stop_rate": None,
+                                  "stop_delay_s": None, "stop_on": True}
     assert body["entries"][2] == {"spread": None, "qty": 0, "price_spread": None,
-                                  "target_profit": None, "stop_rate": None}
+                                  "target_profit": None, "stop_rate": None,
+                                  "stop_delay_s": None, "stop_on": True}
+    # Dly는 0보다 클 때만 값(0.1 = 100ms), '손절' 체크는 그대로 실린다
+    row = tiers_payload([("1.2", "100", "0.9", "0.5", "1.0", "0.1", False)])[0]
+    assert row["stop_delay_s"] == 0.1 and row["stop_on"] is False
+    assert tiers_payload([("1.2", "100", "0.9", "0.5", "1.0", "0", True)])[0][
+        "stop_delay_s"] is None
+    assert tiers_payload([("1.2", "100", "0.9", "0.5", "1.0", "", True)])[0][
+        "stop_delay_s"] is None
     assert body["stop_price_rate"] is None  # 11-25 손절가율 — 빈 칸은 없음
     # 11-17 호가 필터 줄: 빈 칸은 없음(None) — 셋 다 필수라 코어가 실행 켜기를 거부(답 6 "가")
     assert (body["sum5_qty"], body["exclude_qty"], body["min_spread"]) == (None, None, None)
@@ -174,3 +184,20 @@ def test_top_row_locks_all_but_underlying_while_running() -> None:
     free = top_states(False)
     assert all(free[k] == "normal" for k in ("apply", "ref", "open", "start", "end",
                                              "hl_base", "range", "sum5", "excl", "min_sprd"))
+
+
+def test_dly_text_and_missing_rates_with_stop_check() -> None:
+    # 2026-12-01(§4d): Dly(초) 칸 변환, '손절' 체크를 끈 단은 손절률·손절가율을 요구하지 않는다
+    from kp_arb.nxt_open_screen import dly_of, dly_text, missing_rates_text, results_summary
+
+    assert (dly_of("0.1"), dly_of("2"), dly_of("0"), dly_of(""), dly_of("x")) == (
+        0.1, 2.0, None, None, None)
+    assert (dly_text(0.1), dly_text(2.0), dly_text(None), dly_text(0)) == ("0.1", "2", "", "")
+    off = ("1.2", "100", "0.9", "0.5", "", "", False)   # 손절 끔 — 손절률 빈칸이어도 됨
+    on = ("1.0", "100", "0.7", "0.5", "", "", True)
+    assert missing_rates_text([off], "진입", "") is None
+    assert missing_rates_text([off, on], "진입", "") == "진입2 손절률, 손절가율을 입력하세요."
+    assert missing_rates_text([("1.2", "100", "0.9", "", "", "", False)], "진입", "") == (
+        "진입1 목수률을 입력하세요.")
+    assert results_summary([{"plain": True, "info": "개장매매 Off — 감시 1건 종료"}]) == (
+        "개장매매 Off — 감시 1건 종료")

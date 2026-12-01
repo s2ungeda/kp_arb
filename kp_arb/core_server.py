@@ -279,6 +279,10 @@ def auto_check_target(payload: dict[str, Any]) -> Underlying | None:
         return None
     if cmd.endswith("_run") and not payload.get("value"):
         return None
+    # 개장매매 On/Off(§4d)는 멈추는 스위치 — 그 앞에 구독 맞춤(LS 등록)을 끼우지 않는다(검토
+    # 2026-12-01 지적 4: 거기서 예외가 나면 Off 자체가 실행되지 않는다)
+    if cmd == "nxt_open_enable":
+        return None
     try:
         return Underlying(str(payload.get("underlying", "")))
     except ValueError:
@@ -866,8 +870,8 @@ async def _auction_command(engine: AuctionOrderEngine | None, state: CoreState,
 def _nxt_open_command(engine: NxtOpenEngine | None, state: CoreState,
                       body: dict[str, Any]) -> dict[str, Any]:
     """오전 NXT 개장 매매 명령(DESIGN-nxt-open.md §6) — nxt_open_settings(종목 설정 저장) ·
-    nxt_open_run(실행 켜기/끄기 — block entry|exit). 설정은 엔진 없이도 저장되고, 실행은 엔진이
-    있어야 한다."""
+    nxt_open_run(실행 켜기/끄기 — block entry|exit) · nxt_open_enable(개장매매 On/Off, §4d).
+    설정은 엔진 없이도 저장되고, 실행은 엔진이 있어야 한다."""
     from .nxt_open import (
         apply_settings,
         filter_settings_error,
@@ -918,10 +922,24 @@ def _nxt_open_command(engine: NxtOpenEngine | None, state: CoreState,
             f"{st.sum5_qty:g}" if st.sum5_qty is not None else "-",
             f"{st.exclude_qty:g}" if st.exclude_qty is not None else "-",
             f"{st.min_spread * 100:g}%" if st.min_spread is not None else "-",
-            [(t.spread, t.qty, t.price_spread, t.target_profit, t.stop_rate)
-             for t in st.entries],
-            [(t.spread, t.qty, t.price_spread, t.target_profit, t.stop_rate)
-             for t in st.exits])
+            # 2026-12-01(§4d): 뒤 두 값 = Dly(초)·'손절' 체크
+            [(t.spread, t.qty, t.price_spread, t.target_profit, t.stop_rate, t.stop_delay_s,
+              t.stop_on) for t in st.entries],
+            [(t.spread, t.qty, t.price_spread, t.target_profit, t.stop_rate, t.stop_delay_s,
+              t.stop_on) for t in st.exits])
+        return _ok()
+    if cmd == "nxt_open_enable":
+        # 개장매매 On/Off(§4d, 사용자 2026-12-01) — 종목마다. Off면 엔진이 실행을 끄고 감시를 끝내고
+        # 열린 주문을 취소한다. 엔진이 없으면(시세 미접속) 표시만 바꾼다(나간 주문이 있을 수 없다)
+        if not isinstance(body.get("value"), bool):  # 값이 빠진 명령이 "전부 취소"가 되지 않게
+            return _fail(["value(true|false) 필요"])
+        value = bool(body["value"])
+        if engine is not None:
+            engine.set_process(u, value)
+        else:
+            st.enabled = value
+            if not value:
+                st.run_entry = st.run_exit = False
         return _ok()
     if cmd == "nxt_open_run":
         if engine is None:
@@ -930,6 +948,8 @@ def _nxt_open_command(engine: NxtOpenEngine | None, state: CoreState,
         block = str(body.get("block", "entry"))
         if block not in ("entry", "exit"):
             return _fail([f"block은 entry|exit: {block!r}"])
+        if value and not st.enabled:  # 개장매매 Off(§4d) — 화면 버튼도 잠겨 있지만 코어도 막는다
+            return _fail(["개장매매 Off — On으로 바꾼 뒤 켜세요"])
         tiers = st.entries if block == "entry" else st.exits
         why = run_block_error(tiers, "진입" if block == "entry" else "청산") if value else None
         if why:

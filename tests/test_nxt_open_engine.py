@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 from typing import Any
 
 from kp_arb.core_server import _nxt_open_command
@@ -18,8 +19,19 @@ from kp_arb.strategy_core import CoreState
 U = Underlying.SK_HYNIX
 
 
+class FakeBook:
+    """장부 흉내 — 접수된 주문을 열린 것으로 들고, 취소되면 뺀다(개장매매 Off §4d가 읽는다)."""
+
+    def __init__(self) -> None:
+        self.live: dict[str, OrderIntent] = {}
+
+    def open_orders(self) -> list[Any]:
+        return [SimpleNamespace(order_id=oid, intent=it) for oid, it in self.live.items()]
+
+
 class FakeSystem:
     def __init__(self) -> None:
+        self.order_book = FakeBook()
         self.on_trade: list[Any] = []
         self.on_quote: list[Any] = []
         self.on_fx: list[Any] = []
@@ -65,12 +77,16 @@ class FakeSystem:
                 for h in self.on_fill:
                     h(Fill(fill_id=f"early-{out.order_id}", order_id=str(out.order_id), qty=q,
                            price=float(it.price or 0.0), ts=0, venue=Venue.HYPERLIQUID))
+        for it, out in zip(intents, outs, strict=True):
+            if out.order_id:
+                self.order_book.live[str(out.order_id)] = it
         return outs
 
     async def cancel(self, order_id: str, account: Any = None, venue: Any = None) -> None:
         self.canceled.append((order_id, account, venue))
         if order_id in self.cancel_fail:
             raise RuntimeError("취소 응답 없음")
+        self.order_book.live.pop(order_id, None)
 
 
 def _wall(h: int, m: int, s: float) -> float:
@@ -101,6 +117,7 @@ def _engine(wall: float) -> tuple[NxtOpenEngine, FakeSystem, Clock, NxtOpenScree
     # 느슨한 값. 현재가 = (매도 + 매수) × 0.5 = price
     st.sum5_qty, st.exclude_qty, st.min_spread = 1.0, 0.0, 0.01
     st.run_entry = st.run_exit = True
+    st.enabled = True  # 개장매매 On(§4d) — 기본은 Off라 시나리오마다 켜 둔다
     eng = NxtOpenEngine(screen, sys_, clock=lambda: clk.mono, wall=lambda: clk.wall)
     # §4b 기준가(2026-10-29): 없으면 전부 금지라 기존 시나리오엔 호가 중간값 1310.25를 잡아 둔다
     d = eng._day(U)
@@ -277,6 +294,8 @@ async def test_exit_tiers_buy_when_disparity_low() -> None:
 
 def test_core_command_saves_settings_and_guards_run() -> None:
     state = CoreState()
+    for u in (U, Underlying.SAMSUNG):  # 개장매매 On(§4d) — 기본은 Off라 실행 가드 시험 전에 켠다
+        state.nxt_open.of(u).enabled = True
     body = {"cmd": "nxt_open_settings", "underlying": "sk_hynix",
             "start_s": 0.5, "end_s": 5.0,
             "entries": [{"spread": 0.012, "qty": 100, "price_spread": 0.009,
@@ -629,6 +648,7 @@ def test_core_run_refuses_when_quote_filter_blank() -> None:
     # 답 6 "가": 호가 필터 3칸은 셋 다 필수 — 비면 실행 켜기 거부(단 검사 다음)
     state = CoreState()
     st = state.nxt_open.of(U)
+    st.enabled = True
     st.entries = [Tier(0.012, 100, 0.009, 0.002, 0.01)]
     st.stop_price_rate = 0.012
     clk = Clock(_wall(7, 50, 0.0))
@@ -708,27 +728,25 @@ async def test_stop_buys_back_open_qty_then_cancels_take_profit() -> None:
     assert len(sys_.placed) == 3 and len(sys_.canceled) == 1
 
 
-async def test_stop_on_partial_entry_cancels_rest_and_never_places_take_profit() -> None:
-    # 전략주문이 일부만 체결된 상태(익절 주문 없음)에서도 A = 그때까지 체결량으로 손절하고, 남은
-    # 미체결을 취소한다. 그 뒤 늦게 전량 체결돼도 익절은 내지 않는다(§4c-6)
+async def test_no_stop_before_take_profit_is_placed() -> None:
+    # 2026-12-01(§4d-5, 사용자 "익절 발주 뒤에만 손절"): 전략주문이 일부만 체결돼 익절을 아직 안 낸
+    # 단은 손절 조건이 맞아도 손절하지 않는다(11-25의 "일부 체결도 손절"을 대체). 전량 체결돼 익절이
+    # 나간 뒤에는 손절한다
     eng, sys_, _ = await _entry_with_stop()
     _hl_fill(sys_, "f1", "O1", 30.0, 1304.0)
-    _hl_trade(sys_, 1320.0)                          # ≥ 1304 × 1.01 = 1317.04
+    _hl_trade(sys_, 1320.0)                          # ≥ 1304 × 1.01 = 1317.04 — 그래도 안 낸다
     await _settle()
-    assert [[o.tag for o in b] for b in sys_.placed] == [["진입1"], ["진입1손절"]]
-    o = sys_.placed[1][0]
-    assert (o.side, o.qty, o.price) == (Side.BUY, 30.0, 1332.7)   # 1304 × 1.022 = 1332.688 올림
-    assert sys_.canceled == [("O1", None, Venue.HYPERLIQUID)]     # 전략주문 미체결 취소
-    _hl_fill(sys_, "f2", "O1", 70.0, 1304.0)         # 취소보다 먼저 체결된 늦은 통보
+    assert [[o.tag for o in b] for b in sys_.placed] == [["진입1"]]
+    assert sys_.canceled == []
+    pos = eng.live_snapshot()[U.value]["positions"][0]
+    assert not pos["stopped"] and not pos["stop_armed"]
+    _hl_fill(sys_, "f2", "O1", 70.0, 1304.0)         # 전량 → 익절 발주 → 접수되자 손절 감시 시작
     await _settle()
-    assert len(sys_.placed) == 2                     # 익절 주문 없음
-    snap = eng.live_snapshot()[U.value]
-    assert snap["auto_pending"] == []
-    # 그 70은 익절도 손절도 없다 — 주문은 더 내지 않고 상태줄 이력·로그로 알린다(§4c-6 [OPEN])
-    last = snap["results"][-1]
-    assert last["stop"] and last["order_id"] is None
-    assert last["info"] == "뒤 추가 체결 — 주문 없는 수량 70(직접 정리)"
-    assert results_summary([last]) == "진입1손절 뒤 추가 체결 — 주문 없는 수량 70(직접 정리)"
+    await _settle()
+    tags = [o.tag for b in sys_.placed for o in b]
+    assert tags == ["진입1", "진입1청산", "진입1손절"]   # HL 현재가 1320이 이미 손절선 위
+    assert sys_.placed[2][0].qty == 100.0
+    assert sys_.canceled == [("O2", None, Venue.HYPERLIQUID)]
 
 
 async def test_stop_of_exit_tier_sells_below_avg() -> None:
@@ -806,27 +824,29 @@ async def test_stop_notes_cancel_failure_without_retry() -> None:
     assert len(sys_.canceled) == 1                   # 취소도 다시 보내지 않는다(L11)
 
 
-async def test_take_profit_arriving_after_stop_is_canceled() -> None:
-    # 익절 발주가 오가는 사이 손절이 나가면, 익절 주문번호를 받는 즉시 그 주문을 취소한다 —
-    # 안 그러면 손절 뒤에 익절 주문이 호가창에 남는다
+async def test_stop_waits_for_take_profit_response() -> None:
+    # 익절 발주가 오가는 동안은 손절하지 않는다 — 손절 감시는 익절 주문이 접수된 때부터(§4d-4·5).
+    # 응답이 오면 그때 조건을 보고 손절하고, 방금 걸린 익절 주문을 취소한다
     eng, sys_, _ = await _entry_with_stop()
     gate = asyncio.Event()
     sys_.hold["진입1청산"] = gate
     _hl_fill(sys_, "f1", "O1", 100.0, 1304.4)        # 전량 → 익절 발주 시작(응답 대기)
     await _settle()
     assert [[o.tag for o in b] for b in sys_.placed] == [["진입1"], ["진입1청산"]]
-    _hl_trade(sys_, 1320.0)                          # 그 사이 손절
+    _hl_trade(sys_, 1320.0)                          # 손절선 위 — 아직 익절 응답 전
     await _settle()
-    assert [o.tag for o in sys_.placed[-1]] == ["진입1손절"]
-    assert sys_.canceled == []                       # 아직 익절 주문번호를 모른다
+    assert len(sys_.placed) == 2 and sys_.canceled == []
     gate.set()
     await _settle()
+    await _settle()
+    assert [o.tag for o in sys_.placed[-1]] == ["진입1손절"]
     assert sys_.canceled == [("O2", None, Venue.HYPERLIQUID)]
 
 
 async def test_take_profit_kept_when_stop_in_flight_is_rejected() -> None:
-    # 익절 응답이 손절 응답보다 먼저 와도, 손절이 **접수되기 전에는** 익절을 취소하지 않는다 —
-    # 손절이 거부되면 익절 주문은 남아야 한다(검토 2026-11-25 지적 1: 둘 다 없는 포지션 방지)
+    # 손절이 **접수되기 전에는** 익절을 취소하지 않는다 — 손절이 거부되면 익절 주문은 남아야
+    # 한다(검토 2026-11-25 지적 1: 둘 다 없는 포지션 방지). 2026-12-01(§4d)부터 손절은 익절 응답
+    # 뒤에야 나가므로 순서는 "익절 응답 → 손절 발주 → 손절 응답(거부)"다
     eng, sys_, _ = await _entry_with_stop()
     tp_gate, stop_gate = asyncio.Event(), asyncio.Event()
     sys_.hold["진입1청산"], sys_.hold["진입1손절"] = tp_gate, stop_gate
@@ -846,7 +866,8 @@ async def test_take_profit_kept_when_stop_in_flight_is_rejected() -> None:
 
 
 async def test_take_profit_canceled_once_when_both_responses_overlap() -> None:
-    # 익절 응답 → 손절 응답(접수) 순서로 겹쳐 와도 익절 취소는 한 번(검토 2026-11-25 지적 2)
+    # 익절 응답 → (그때 손절 발주) → 손절 응답(접수) 순서에서 익절 취소는 한 번(검토 2026-11-25
+    # 지적 2; 2026-12-01부터 손절은 익절 응답 뒤에야 나간다)
     eng, sys_, _ = await _entry_with_stop()
     tp_gate, stop_gate = asyncio.Event(), asyncio.Event()
     sys_.hold["진입1청산"], sys_.hold["진입1손절"] = tp_gate, stop_gate
@@ -924,3 +945,303 @@ def test_settings_save_rechecks_run_guards_while_running() -> None:
     # 꺼진 세트(청산)는 저장 때 안 본다 — 반만 고치는 중일 수 있다
     assert _nxt_open_command(None, state, {**body, "exits": [
         {"spread": -0.004, "qty": 10, "price_spread": -0.002}]})["ok"]
+
+
+# --- 2026-12-01(§4d): 손절 딜레이(Dly)·'손절' 체크·개장매매 On/Off ---
+
+async def _entry_filled(tier: Tier) -> tuple[NxtOpenEngine, FakeSystem, Clock, NxtOpenScreen]:
+    """진입1 하나가 나가 전량 체결되고 익절 O2가 걸린 상태."""
+    eng, sys_, clk, screen = _engine(_wall(8, 0, 1.2))
+    st = screen.of(U)
+    st.entries = [tier]
+    st.stop_price_rate = 0.012
+    eng._on_quote(_nxt(1_729_000.0))
+    clk.advance(1.0)
+    eng._on_quote(_nxt(1_729_000.0))
+    await _settle()
+    _hl_fill(sys_, "f1", "O1", 100.0, 1304.4)
+    await _settle()
+    assert [[o.tag for o in b] for b in sys_.placed] == [["진입1"], ["진입1청산"]]
+    return eng, sys_, clk, screen
+
+
+async def test_stop_delay_counts_from_take_profit_placement() -> None:
+    # Dly 2초: 익절 주문이 접수된 뒤 2초 동안은 손절선을 넘어도 안 내고, 지난 뒤 첫 시세에서 낸다
+    eng, sys_, clk, _ = await _entry_filled(
+        Tier(0.012, 100, 0.009, 0.002, 0.01, stop_delay_s=2.0))
+    _hl_trade(sys_, 1320.0)
+    await _settle()
+    assert len(sys_.placed) == 2
+    pos = eng.live_snapshot()[U.value]["positions"][0]
+    assert pos["stop_delay_s"] == 2.0 and not pos["stop_armed"]
+    clk.advance(1.9)
+    _hl_trade(sys_, 1320.0)
+    await _settle()
+    assert len(sys_.placed) == 2                     # 아직 1.9초
+    clk.advance(0.1)
+    _hl_trade(sys_, 1320.0)
+    await _settle()
+    assert [o.tag for o in sys_.placed[-1]] == ["진입1손절"]
+    assert sys_.canceled == [("O2", None, Venue.HYPERLIQUID)]
+
+
+async def test_stop_unchecked_tier_never_stops() -> None:
+    # '손절' 체크를 끈 단은 손절률이 적혀 있어도 손절 주문을 내지 않는다(익절만)
+    eng, sys_, clk, _ = await _entry_filled(
+        Tier(0.012, 100, 0.009, 0.002, 0.01, stop_on=False))
+    clk.advance(10.0)
+    _hl_trade(sys_, 1400.0)
+    await _settle()
+    assert len(sys_.placed) == 2 and sys_.canceled == []
+    assert eng.live_snapshot()[U.value]["positions"][0]["stop_rate"] is None
+
+
+async def test_stop_still_works_when_take_profit_could_not_be_placed() -> None:
+    # 전량 체결됐는데 익절이 거부되면 그 시각부터 Dly를 세고 손절은 살아 있다(§4d-5) — 익절도 손절도
+    # 없는 포지션을 남기지 않는다
+    eng, sys_, clk, screen = _engine(_wall(8, 0, 1.2))
+    st = screen.of(U)
+    st.entries = [Tier(0.012, 100, 0.009, 0.002, 0.01, stop_delay_s=1.0)]
+    st.stop_price_rate = 0.012
+    sys_.place_fail = {"진입1청산"}
+    eng._on_quote(_nxt(1_729_000.0))
+    clk.advance(1.0)
+    eng._on_quote(_nxt(1_729_000.0))
+    await _settle()
+    _hl_fill(sys_, "f1", "O1", 100.0, 1304.4)
+    await _settle()
+    assert [o.tag for b in sys_.placed for o in b] == ["진입1", "진입1청산"]
+    _hl_trade(sys_, 1320.0)
+    await _settle()
+    assert len(sys_.placed) == 2                     # 딜레이 1초 전
+    clk.advance(1.0)
+    _hl_trade(sys_, 1320.0)
+    await _settle()
+    assert [o.tag for o in sys_.placed[-1]] == ["진입1손절"]
+    assert sys_.canceled == []                       # 취소할 익절 주문이 없다
+
+
+async def test_process_off_cancels_open_orders_and_ends_watch() -> None:
+    # 개장매매 On → Off: 그 종목의 실행을 끄고, 장부에 열린 이 화면 주문(익절 등)을 모두 취소하고,
+    # 익절·손절 감시를 끝낸다 — 그 뒤 손절선을 넘어도 주문이 안 나간다. 다른 출처·다른 종목 주문은
+    # 건드리지 않는다
+    eng, sys_, clk, screen = await _entry_filled(Tier(0.012, 100, 0.009, 0.002, 0.01))
+    st = screen.of(U)
+    other = OrderIntent(venue=Venue.HYPERLIQUID, underlying=U, instrument=Instrument.HL_PERP,
+                        side=Side.BUY, qty=1, price=1300.0, source="자동M", tag="x")
+    sys_.order_book.live["A9"] = other               # 다른 출처 주문
+    sam = OrderIntent(venue=Venue.HYPERLIQUID, underlying=Underlying.SAMSUNG,
+                      instrument=Instrument.HL_PERP, side=Side.BUY, qty=1, price=100.0,
+                      source="NXT개장", tag="진입1청산")
+    sys_.order_book.live["S1"] = sam                 # 다른 종목의 개장매매 주문
+    sys_.order_book.live.pop("O1")                   # 전략주문은 전량 체결돼 닫혔다
+    assert st.enabled
+    eng.set_process(U, False)
+    await _settle()
+    assert not st.enabled and not st.run_entry and not st.run_exit
+    assert sys_.canceled == [("O2", None, Venue.HYPERLIQUID)]
+    snap = eng.live_snapshot()[U.value]
+    assert snap["enabled"] is False and snap["positions"] == [] and snap["auto_pending"] == []
+    last = snap["results"][-1]
+    assert last["plain"] and last["info"] == "개장매매 Off — 감시 1건 종료, 주문 1건 취소 요청"
+    assert results_summary([last]) == "개장매매 Off — 감시 1건 종료, 주문 1건 취소 요청"
+    clk.advance(5.0)
+    _hl_trade(sys_, 1400.0)                          # 손절선 훨씬 위 — 감시가 끝나 안 나간다
+    await _settle()
+    assert len(sys_.placed) == 2 and len(sys_.canceled) == 1
+    # Off → On: 표시만 바뀐다(실행은 다시 눌러야 함)
+    eng.set_process(U, True)
+    assert st.enabled and not st.run_entry and not st.run_exit
+
+
+async def test_process_off_counts_only_unfinished_watches() -> None:
+    # 익절이 다 체결돼 끝난 단은 "감시 N건"에 세지 않는다(실측 2026-12-01: 끝난 단까지 세어 1건)
+    eng, sys_, _clk, _ = await _entry_filled(Tier(0.012, 100, 0.009, 0.002, 0.01))
+    sys_.order_book.live.pop("O1")
+    _hl_fill(sys_, "t1", "O2", 100.0, 1290.0)        # 익절 주문 전량 체결
+    sys_.order_book.live.pop("O2")
+    await _settle()
+    eng.set_process(U, False)
+    await _settle()
+    assert sys_.canceled == []
+    assert eng._day(U).note == "개장매매 Off — 감시 0건 종료, 주문 0건 취소 요청"
+
+
+async def test_process_off_reports_cancel_failure_without_retry() -> None:
+    eng, sys_, _clk, _ = await _entry_filled(Tier(0.012, 100, 0.009, 0.002, 0.01))
+    sys_.order_book.live.pop("O1")
+    sys_.cancel_fail = {"O2"}
+    eng.set_process(U, False)
+    await _settle()
+    assert sys_.canceled == [("O2", None, Venue.HYPERLIQUID)]   # 한 번만(L11)
+    assert eng._day(U).note == "개장매매 Off — 감시 1건 종료, 주문 1건 취소 요청(실패 1건: #O2)"
+
+
+async def test_order_answered_after_process_off_is_canceled_and_not_watched() -> None:
+    # 전략주문 발주가 오가는 사이 개장매매를 끄면, 응답으로 주문번호를 받는 즉시 그 주문을 취소하고
+    # 익절·손절을 걸지 않는다
+    eng, sys_, clk, screen = _engine(_wall(8, 0, 1.2))
+    st = screen.of(U)
+    st.entries = [Tier(0.012, 100, 0.009, 0.002, 0.01)]
+    st.stop_price_rate = 0.012
+    gate = asyncio.Event()
+    sys_.hold["진입1"] = gate
+    eng._on_quote(_nxt(1_729_000.0))
+    clk.advance(1.0)
+    eng._on_quote(_nxt(1_729_000.0))
+    await _settle()
+    assert [[o.tag for o in b] for b in sys_.placed] == [["진입1"]]
+    eng.set_process(U, False)                        # 응답 전 Off — 장부엔 아직 주문이 없다
+    await _settle()
+    assert sys_.canceled == []
+    gate.set()
+    await _settle()
+    assert sys_.canceled == [("O1", None, Venue.HYPERLIQUID)]
+    snap = eng.live_snapshot()[U.value]
+    assert snap["positions"] == []
+    # 화면 상태줄 이력에도 남는다(검토 2026-12-01 지적 3)
+    assert snap["results"][-1]["info"] == (
+        "개장매매 Off 뒤 접수된 진입1 #O1 취소 요청 — 체결된 수량은 직접 정리")
+    _hl_fill(sys_, "f1", "O1", 100.0, 1304.4)        # 취소보다 먼저 체결됐어도 익절은 안 나간다
+    await _settle()
+    assert len(sys_.placed) == 1
+
+
+async def test_take_profit_answered_after_process_off_is_canceled() -> None:
+    eng, sys_, clk, screen = _engine(_wall(8, 0, 1.2))
+    st = screen.of(U)
+    st.entries = [Tier(0.012, 100, 0.009, 0.002, 0.01)]
+    st.stop_price_rate = 0.012
+    eng._on_quote(_nxt(1_729_000.0))
+    clk.advance(1.0)
+    eng._on_quote(_nxt(1_729_000.0))
+    await _settle()
+    gate = asyncio.Event()
+    sys_.hold["진입1청산"] = gate
+    _hl_fill(sys_, "f1", "O1", 100.0, 1304.4)        # 익절 발주 시작(응답 대기)
+    await _settle()
+    sys_.order_book.live.pop("O1")
+    eng.set_process(U, False)
+    await _settle()
+    assert sys_.canceled == []                       # 익절은 아직 번호가 없다
+    gate.set()
+    await _settle()
+    assert sys_.canceled == [("O2", None, Venue.HYPERLIQUID)]
+    _hl_trade(sys_, 1400.0)
+    await _settle()
+    assert len(sys_.placed) == 2                     # 손절도 안 나간다
+
+
+async def test_core_enable_command_and_run_guard_when_off() -> None:
+    # 코어의 명령 처리와 같이 이벤트 루프 안에서 — Off는 취소 태스크를 띄운다
+    state = CoreState()
+    st = state.nxt_open.of(U)
+    st.entries[0] = Tier(0.012, 100, 0.009, 0.002, 0.01)
+    st.sum5_qty, st.exclude_qty, st.min_spread, st.stop_price_rate = 1.0, 0.0, 0.01, 0.012
+    sys_ = FakeSystem()
+    eng = NxtOpenEngine(state.nxt_open, sys_, clock=lambda: 1000.0,
+                        wall=lambda: _wall(7, 50, 0.0))
+    base = {"underlying": "sk_hynix"}
+    # 코어를 켠 직후는 Off(사용자 2026-12-01 "접속 후 상태는 기본으로 Off") — 실행 켜기 거부
+    assert not st.enabled
+    out = _nxt_open_command(eng, state, {**base, "cmd": "nxt_open_run", "block": "entry",
+                                         "value": True})
+    assert out["errors"] == ["개장매매 Off — On으로 바꾼 뒤 켜세요"]
+    assert _nxt_open_command(eng, state, {**base, "cmd": "nxt_open_enable", "value": True})["ok"]
+    assert _nxt_open_command(eng, state, {**base, "cmd": "nxt_open_run", "block": "entry",
+                                          "value": True})["ok"]
+    assert _nxt_open_command(eng, state, {**base, "cmd": "nxt_open_enable", "value": False})["ok"]
+    assert not st.enabled and not st.run_entry
+    out = _nxt_open_command(eng, state, {**base, "cmd": "nxt_open_run", "block": "entry",
+                                         "value": True})
+    assert out["errors"] == ["개장매매 Off — On으로 바꾼 뒤 켜세요"]
+    assert _nxt_open_command(eng, state, {**base, "cmd": "nxt_open_enable", "value": True})["ok"]
+    assert st.enabled and not st.run_entry           # 켜도 실행은 다시 눌러야 한다
+    # 엔진 없이도(시세 미접속) 표시는 바뀐다
+    assert _nxt_open_command(None, state, {**base, "cmd": "nxt_open_enable", "value": False})["ok"]
+    assert not st.enabled
+
+
+def test_core_run_guard_skips_stop_rate_when_stop_unchecked() -> None:
+    # '손절' 체크를 끈 완전한 단은 손절률·손절가율 없이도 켜진다(§4d-6). 켠 단은 그대로 필수
+    state = CoreState()
+    st = state.nxt_open.of(U)
+    st.enabled = True
+    st.sum5_qty, st.exclude_qty, st.min_spread = 1.0, 0.0, 0.01
+    sys_ = FakeSystem()
+    eng = NxtOpenEngine(state.nxt_open, sys_, clock=lambda: 1000.0,
+                        wall=lambda: _wall(7, 50, 0.0))
+    run = {"cmd": "nxt_open_run", "underlying": "sk_hynix", "block": "entry", "value": True}
+    st.entries[0] = Tier(0.012, 100, 0.009, 0.002, None, stop_on=False)
+    assert _nxt_open_command(eng, state, run)["ok"]
+    st.run_entry = False
+    st.entries[0] = Tier(0.012, 100, 0.009, 0.002, None, stop_on=True)
+    assert _nxt_open_command(eng, state, run)["errors"] == ["진입1 손절률 없음"]
+    st.entries[0] = Tier(0.012, 100, 0.009, 0.002, 0.01, stop_on=True)
+    assert _nxt_open_command(eng, state, run)["errors"] == ["손절가율 없음"]
+
+
+async def test_process_off_before_spawned_task_runs_sends_nothing() -> None:
+    # 검토 2026-12-01 지적 1: 판정이 발주 태스크를 띄운 직후(태스크가 돌기 전) 개장매매를 끄면 그
+    # 태스크는 주문을 내지 않는다 — 세대 번호를 띄우는 자리에서 잡는다. 익절·손절 태스크도 같다
+    eng, sys_, clk, screen = _engine(_wall(8, 0, 1.2))
+    st = screen.of(U)
+    st.entries = [Tier(0.012, 100, 0.009, 0.002, 0.01)]
+    st.stop_price_rate = 0.012
+    eng._on_quote(_nxt(1_729_000.0))
+    clk.advance(1.0)
+    eng._on_quote(_nxt(1_729_000.0))                 # 판정 → 발주 태스크를 띄움(아직 안 돎)
+    eng.set_process(U, False)                        # 같은 바퀴에서 Off
+    await _settle()
+    assert sys_.placed == [] and sys_.canceled == []
+    # 익절 태스크: 전량 체결로 띄운 직후 Off
+    eng2, sys2, clk2, screen2 = _engine(_wall(8, 0, 1.2))
+    st2 = screen2.of(U)
+    st2.entries = [Tier(0.012, 100, 0.009, 0.002, 0.01)]
+    st2.stop_price_rate = 0.012
+    eng2._on_quote(_nxt(1_729_000.0))
+    clk2.advance(1.0)
+    eng2._on_quote(_nxt(1_729_000.0))
+    await _settle()
+    sys2.order_book.live.pop("O1")
+    _hl_fill(sys2, "f1", "O1", 100.0, 1304.4)        # 익절 태스크를 띄움(아직 안 돎)
+    eng2.set_process(U, False)
+    await _settle()
+    assert [o.tag for b in sys2.placed for o in b] == ["진입1"]   # 익절은 나가지 않았다
+    # 손절 태스크: 조건이 맞아 띄운 직후 Off
+    eng3, sys3, _clk3, _ = await _entry_filled(Tier(0.012, 100, 0.009, 0.002, 0.01))
+    sys3.order_book.live.pop("O1")
+    _hl_trade(sys3, 1320.0)                          # 손절 태스크를 띄움(아직 안 돎)
+    eng3.set_process(U, False)
+    await _settle()
+    assert [o.tag for b in sys3.placed for o in b] == ["진입1", "진입1청산"]   # 손절 안 나감
+    assert sys3.canceled == [("O2", None, Venue.HYPERLIQUID)]                # 익절은 취소
+
+
+async def test_process_off_cancels_engine_known_orders_without_source_tag() -> None:
+    # 검토 2026-12-01 지적 5: 장부에 출처 표시 없이 들어온 주문이라도 엔진이 아는 번호(익절 등)면
+    # Off가 취소한다
+    eng, sys_, _clk, _ = await _entry_filled(Tier(0.012, 100, 0.009, 0.002, 0.01))
+    sys_.order_book.live.pop("O1")
+    tp = sys_.order_book.live["O2"]
+    sys_.order_book.live["O2"] = tp.model_copy(update={"source": ""})
+    eng.set_process(U, False)
+    await _settle()
+    assert sys_.canceled == [("O2", None, Venue.HYPERLIQUID)]
+
+
+def test_core_enable_command_requires_value_and_skips_quote_plan() -> None:
+    # 값이 빠진 명령은 거부(전부 취소가 되지 않게). 끄기·켜기 명령은 종목 자동 체크(구독 맞춤)를
+    # 거치지 않는다 — 멈추는 스위치 앞에 LS 등록을 끼우지 않는다(검토 2026-12-01 지적 4·9)
+    from kp_arb.core_server import auto_check_target
+
+    state = CoreState()
+    state.nxt_open.of(U).enabled = True
+    out = _nxt_open_command(None, state, {"cmd": "nxt_open_enable", "underlying": "sk_hynix"})
+    assert out["errors"] == ["value(true|false) 필요"] and state.nxt_open.of(U).enabled
+    assert auto_check_target({"cmd": "nxt_open_enable", "underlying": "sk_hynix",
+                              "value": False}) is None
+    assert auto_check_target({"cmd": "nxt_open_enable", "underlying": "sk_hynix",
+                              "value": True}) is None
+    assert auto_check_target({"cmd": "nxt_open_run", "underlying": "sk_hynix",
+                              "value": True}) is U

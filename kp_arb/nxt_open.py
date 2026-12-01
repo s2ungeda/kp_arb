@@ -39,6 +39,11 @@ class Tier:
     # 손절률(§4c, 사용자 2026-11-25): HL 현재가가 체결평균가에서 이만큼 불리하게 가면 손절.
     # 양수 % → 소수, 비면 그 단은 손절 없음
     stop_rate: float | None = None
+    # 손절 딜레이(§4d, 사용자 2026-12-01 "Dly(초)"): 익절 주문 접수 뒤 이 초가 지나야 손절 조건을
+    # 본다. 0보다 클 때만 값(0.1 = 100ms), 없으면 딜레이 없음
+    stop_delay_s: float | None = None
+    # '손절' 사용 체크(§4d) — 끄면 이 단은 손절 주문을 내지 않는다. 옛 저장값(키 없음)은 켬
+    stop_on: bool = True
 
     def valid(self) -> bool:
         return self.spread is not None and self.qty > 0 and self.price_spread is not None
@@ -70,17 +75,17 @@ def run_block_error(tiers: list[Tier], label: str) -> str | None:
             continue
         if t.target_profit is None:
             return f"{label}{i + 1} 목수률 없음"
-        if t.stop_rate is None:
+        if t.stop_on and t.stop_rate is None:  # 손절을 켠 단만(§4d-6, 2026-12-01)
             return f"{label}{i + 1} 손절률 없음"
     return None
 
 
 def stop_settings_error(st: NxtOpenSettings) -> str | None:
     """실행 켜기 가드(§4c-2) — 손절률을 적은 완전한 단이 있는데 손절가율(종목 하나)이 비면 거부.
-    없으면 None."""
+    없으면 None. '손절' 체크를 끈 단은 세지 않는다(§4d-6)."""
     if st.stop_price_rate is not None:
         return None
-    if any(t.valid() and t.stop_rate is not None for t in st.entries + st.exits):
+    if any(t.valid() and t.stop_on and t.stop_rate is not None for t in st.entries + st.exits):
         return "손절가율 없음"
     return None
 
@@ -121,6 +126,10 @@ class AutoExit:
     # 발주 때의 손절가율(종목 설정값을 그때 잡아 둔다 — 손절률과 같은 시점, 검토 지적 8). 그때
     # 없었으면 None이고 손절 순간의 설정값을 본다
     stop_price_rate: float | None = None
+    stop_delay_s: float | None = None  # 손절 딜레이(§4d) — 없으면 딜레이 없음
+    # 손절 감시가 시작되는 기준 시각(monotonic, §4d-4·5) — 익절 주문이 접수된(또는 내려다 못 낸)
+    # 때. None이면 아직 익절을 내지 않은 단 = 손절 안 함
+    stop_from: float | None = None
 
     def add_tp_fill(self, fill_id: str, qty: float) -> None:
         """익절 주문의 체결 누적(같은 체결번호는 한 번) — B."""
@@ -128,6 +137,14 @@ class AutoExit:
             return
         self.tp_fill_ids.add(fill_id)
         self.tp_filled += max(0.0, qty)
+
+    def watching(self) -> bool:
+        """아직 감시 중인 단인가 — 손절 주문이 접수됐거나, 전량 체결된 뒤 익절로 다 닫혔으면 끝난
+        단이다. 개장매매 Off 알림의 "감시 N건"은 이것만 센다(실측 2026-12-01: 익절이 다 체결된
+        단까지 세어 "감시 1건 종료"로 나왔다)."""
+        if self.stop_order_id:
+            return False
+        return not (self.filled >= self.qty - 1e-9 and self.open_qty() == 0.0)
 
     def open_qty(self) -> float:
         """C = A − B — 아직 익절되지 않은 체결 수량(0 미만은 0). 부분 체결을 더한 값은 부동소수
@@ -185,6 +202,15 @@ def stop_triggered(side: Side, avg: float | None, stop_rate: float | None,
     return hl_now <= avg * (1.0 - stop_rate)
 
 
+def stop_armed(stop_from: float | None, delay_s: float | None, now: float) -> bool:
+    """손절 감시를 시작했나(§4d-4·5, 사용자 2026-12-01): 익절 주문을 낸 뒤(stop_from 있음)이고 그
+    시각부터 Dly초가 지났을 때만. Dly가 없거나 0 이하면 딜레이 없음. 순수."""
+    if stop_from is None:
+        return False
+    delay = delay_s if delay_s is not None and delay_s > 0 else 0.0
+    return now - stop_from >= delay - 1e-9  # 100.1 − 100.0 = 0.0999…(부동소수) 같은 경계 보정
+
+
 def stop_price(avg: float, stop_rate: float, stop_price_rate: float, side: Side,
                sz_decimals: int | None) -> float | None:
     """손절 주문가(§4c-13, 사용자 2026-11-25 "주문가격 = 체결평균가 × (1 + 손절률 + 손절가율)"):
@@ -236,6 +262,10 @@ class NxtOpenSettings:
     # 손절가율(§4c, 사용자 2026-11-25): 손절 주문가 = 체결평균가 × (1 ± 손절가율) — 종목 하나,
     # 모든 단이 같이 쓴다. 양수 % → 소수, 비면 None(손절률을 적은 단이 있으면 실행 켤 때 거부)
     stop_price_rate: float | None = None
+    # 개장매매 On/Off(§4d, 사용자 2026-12-01) — 종목마다. 끄면 실행을 못 켜고, 켜져 있다 끄면 엔진이
+    # 그 종목의 주문을 다 취소하고 감시를 끝낸다. **코어를 켜면 항상 Off로 시작**(사용자 2026-12-01
+    # "접속 후 상태는 기본으로 Off") — 실행(run_*)처럼 복원하지 않는다
+    enabled: bool = False
     entries: list[Tier] = field(default_factory=_tiers)
     exits: list[Tier] = field(default_factory=_tiers)
     run_entry: bool = False   # 진입(HL매도) 실행 — 화면 표의 병합 버튼(사용자 2026-10-20 목업)
@@ -263,7 +293,8 @@ class Plan:
     qty: float
     price_spread: float
     target_profit: float | None = None  # 자동청산(§4a) 목표수익률 — 없는 단은 None
-    stop_rate: float | None = None      # 손절률(§4c) — 없는 단은 None
+    stop_rate: float | None = None      # 손절률(§4c) — 없는 단·'손절' 체크를 끈 단은 None
+    stop_delay_s: float | None = None   # 손절 딜레이(§4d) — 없으면 None
 
 
 # --- 계산 ---
@@ -490,13 +521,16 @@ def judge(entry_disp: float | None, exit_disp: float | None, settings: NxtOpenSe
     **이미 발주된 단(fired)은 다시 보지 않는다** — 단마다 그날 한 번(사용자 2026-10-23 "주문 나간
     세트만 멈추고 설정한 시간까지는 계속 실행 — 최대한 주문이 많이 나가게")."""
     plans: list[Plan] = []
+    if not settings.enabled:  # 개장매매 Off(§4d) — 실행 표시가 남아 있어도 판정하지 않는다
+        return plans
     if entry_disp is not None and settings.run_entry:
         for i, t in enumerate(settings.entries):
             if ("entry", i) in fired:
                 continue
             if t.valid() and t.spread is not None and entry_disp >= t.spread:
                 plans.append(Plan("entry", i, Side.SELL, t.qty, float(t.price_spread or 0.0),
-                                  t.target_profit, t.stop_rate))
+                                  t.target_profit, t.stop_rate if t.stop_on else None,
+                                  t.stop_delay_s))
     if plans:
         return plans
     if exit_disp is not None and settings.run_exit:
@@ -505,7 +539,8 @@ def judge(entry_disp: float | None, exit_disp: float | None, settings: NxtOpenSe
                 continue
             if t.valid() and t.spread is not None and exit_disp <= t.spread:
                 plans.append(Plan("exit", i, Side.BUY, t.qty, float(t.price_spread or 0.0),
-                                  t.target_profit, t.stop_rate))
+                                  t.target_profit, t.stop_rate if t.stop_on else None,
+                                  t.stop_delay_s))
     return plans
 
 
@@ -521,10 +556,13 @@ def _tier_from(raw: object) -> Tier:
             setattr(out, key, float(v))
     # 목표수익률·손절률은 양수만(0·음수·옛 청산가 키는 없음으로). 옛 auto_exit 키는 읽지 않는다
     # (2026-11-25 항상 자동청산)
-    for key in ("target_profit", "stop_rate"):
+    # 손절 딜레이(§4d)도 0보다 클 때만 값
+    for key in ("target_profit", "stop_rate", "stop_delay_s"):
         v = raw.get(key)
         if isinstance(v, int | float) and not isinstance(v, bool) and v > 0:
             setattr(out, key, float(v))
+    if isinstance(raw.get("stop_on"), bool):  # '손절' 체크 — 키가 없으면 켬(옛 저장값)
+        out.stop_on = bool(raw["stop_on"])
     q = raw.get("qty")
     if isinstance(q, int | float) and not isinstance(q, bool) and q >= 0:
         out.qty = float(q)
@@ -579,6 +617,7 @@ def settings_from_dict(raw: object) -> NxtOpenSettings:
     sp = raw.get("stop_price_rate")  # 손절가율(§4c) — 양수만, 아니면 없음
     if isinstance(sp, int | float) and not isinstance(sp, bool) and sp > 0:
         st.stop_price_rate = float(sp)
+    # 개장매매 On/Off(§4d)는 복원하지 않는다 — 코어를 켜면 항상 Off(사용자 2026-12-01)
     for key in ("entries", "exits"):
         rows = raw.get(key)
         if isinstance(rows, list):
@@ -620,14 +659,15 @@ def apply_settings(st: NxtOpenSettings, body: dict[str, Any],
     if "hl_base_hms" in body and new.hl_base_hms != body["hl_base_hms"]:
         errors.append("HL기준시간은 HH:MM:SS")
     # 목표수익률·손절률은 양수만(사용자 2026-11-17·11-25) — 음수는 거부(0·빈칸은 없음)
-    for field_key, name in (("target_profit", "목표수익률"), ("stop_rate", "손절률")):
+    for field_key, name in (("target_profit", "목표수익률"), ("stop_rate", "손절률"),
+                            ("stop_delay_s", "Dly")):
         for key in ("entries", "exits"):
             rows = body.get(key)
             if isinstance(rows, list) and any(
                     isinstance(r, dict) and isinstance(r.get(field_key), int | float)
                     and not isinstance(r.get(field_key), bool) and r[field_key] < 0
                     for r in rows):
-                errors.append(f"{name}은 양수만")
+                errors.append(f"{name}은 양수만" if name != "Dly" else "Dly는 0 이상")
                 break
     sp = body.get("stop_price_rate")
     if isinstance(sp, int | float) and not isinstance(sp, bool) and sp < 0:
@@ -647,7 +687,7 @@ def apply_settings(st: NxtOpenSettings, body: dict[str, Any],
     st.sum5_qty, st.exclude_qty, st.min_spread = (  # 11-17 호가 필터 칸(§1a)
         new.sum5_qty, new.exclude_qty, new.min_spread)
     st.stop_price_rate = new.stop_price_rate  # 11-25 손절가율(§4c)
-    return []
+    return []  # enabled(On/Off)는 여기서 안 바꾼다 — nxt_open_enable 명령만
 
 
 def _as_dict(st: NxtOpenSettings) -> dict[str, Any]:

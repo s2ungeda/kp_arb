@@ -43,6 +43,7 @@ from .nxt_open import (
     range_block,
     range_limits,
     remaining_tiers,
+    stop_armed,
     stop_price,
     stop_triggered,
     t0_verdict,
@@ -58,6 +59,7 @@ class _System(Protocol):
     instruments: dict[tuple[Underlying, Instrument], Any]
     usdkrw_spot: float | None
     usdkrw_spot_src: str | None
+    order_book: Any  # 개장매매 Off(§4d) 때 열려 있는 이 화면 주문을 찾는다 — open_orders()
 
     async def place_many(self, intents: Any, cloids: Any = None) -> Any: ...
     async def cancel(self, order_id: str, account: Any = None, venue: Any = None) -> None: ...
@@ -79,6 +81,8 @@ class TierResult:
     auto_target: float | None = None  # 전략주문이면 그 단에 걸어 둔 목표수익률(없으면 None)
     stop: bool = False                # 손절 주문(§4c) — 상태줄 "진입1손절 …"
     stop_rate: float | None = None    # 전략주문이면 그 단의 손절률(없으면 None)
+    stop_delay_s: float | None = None  # 전략주문이면 그 단의 손절 딜레이(§4d, 없으면 None)
+    plain: bool = False               # 단 이름 없이 글 그대로 보일 알림 줄(개장매매 Off 등)
     # 주문이 아닌 알림 한 줄(손절을 못 낸 사유·취소 실패 등) — 발주 결과와 같은 길로 상태줄 이력에
     # 남긴다(발주한 날은 상태줄이 비고(note)를 안 보여 준다 — 검토 2026-11-25 지적 5)
     info: str | None = None
@@ -139,6 +143,9 @@ class NxtOpenEngine:
         self._tasks: set[asyncio.Task[None]] = set()
         # 등록 전 체결(§4a-3): 주문번호 → [(체결번호, 수량, 체결가)] — 발주 응답보다 먼저 온 통보
         self._early_fills: dict[str, list[tuple[str, float, float]]] = {}
+        # 종목별 세대 번호(§4d) — 개장매매를 끌 때마다 1 늘린다. 발주가 오가는 사이 꺼졌으면 응답을
+        # 받은 쪽이 번호가 달라진 것을 보고 그 주문을 바로 취소한다
+        self._epoch: dict[Underlying, int] = {u: 0 for u in Underlying}
         for name, handler in (("on_quote", self._on_quote), ("on_fx", self._on_fx),
                               ("on_fill", self._on_fill), ("on_trade", self._on_trade)):
             hooks = getattr(system, name, None)
@@ -165,6 +172,96 @@ class NxtOpenEngine:
             st.run_exit = value
         self._log.info("[NXT개장] %s %s 실행 %s", u.value, "진입" if block == "entry" else "청산",
                        "켬" if value else "끔")
+
+    def set_process(self, u: Underlying, value: bool) -> None:
+        """개장매매 On/Off(§4d, 사용자 2026-12-01) — 종목마다. On은 표시만 바꾼다(실행은 다시 눌러야
+        켜진다). Off는 그 종목의 실행을 끄고, 익절 대기·손절 감시를 끝내고, 장부에 열려 있는 이
+        화면 주문(전략주문 미체결·익절·손절)을 모두 취소한다. 그 순간 오가던 발주는 응답 쪽이
+        세대 번호를 보고 취소한다(_cancel_if_off)."""
+        st = self.settings(u)
+        was = st.enabled
+        st.enabled = value
+        if value:
+            if not was:
+                self._log.info("[NXT개장] %s 개장매매 On(실행은 다시 켜야 함)", u.value)
+            return
+        st.run_entry = st.run_exit = False
+        self._epoch[u] += 1
+        d = self._day(u)
+        # 이미 끝난 단(익절로 다 닫힘·손절 접수)은 세지 않는다 — 기록은 화면 표시용으로 남아 있다
+        watched = sum(1 for ae in d.auto_exits.values() if ae.watching())
+        # 엔진이 아는 주문번호(전략주문·익절·손절) — 장부에 출처 없이 들어온 주문도 잡게 같이 넘긴다
+        # (검토 2026-12-01 지적 5)
+        known: set[str] = set()
+        for ae in d.auto_exits.values():
+            known.update(x for x in (ae.order_id, ae.tp_order_id, ae.stop_order_id) if x)
+        # 제자리에서 비운다 — reset_day가 같은 사전을 새 상태로 들고 가기 때문에 새로 만들면 안 된다
+        d.auto_exits.clear()
+        d.tp_orders.clear()
+        d.stop_noted.clear()
+        self._log.warning("[NXT개장] %s 개장매매 Off — 실행 끔, 익절·손절 감시 %d건 종료, "
+                          "열린 주문 취소(남은 포지션은 직접 정리)", u.value, watched)
+        self._spawn(self._cancel_all(u, d, watched, known))
+
+    async def _cancel_all(self, u: Underlying, d: DayState, watched: int,
+                          known: set[str] | None = None) -> None:
+        """개장매매 Off — 장부에 열려 있는 그 종목의 NXT개장 출처 HL 주문을 모두 취소(+ 엔진이 아는
+        번호 known 중 장부에 열려 있는 것 — 출처 표시가 없어도). 실패는 기록만(다시 보내지 않는다,
+        L11). 코어를 다시 켜기 전에 나간 주문은 엔진도 모르고 장부에도 출처가 없어 못 잡는다
+        (§4d-2)."""
+        book = getattr(self._system, "order_book", None)
+        if book is None:
+            self._log.error("[NXT개장] %s Off — 장부가 없어 열린 주문을 찾지 못함(직접 확인 필요)",
+                            u.value)
+        opened = list(book.open_orders()) if book is not None else []
+        known = known or set()
+        mine = [o for o in opened
+                if o.intent.venue is Venue.HYPERLIQUID and (
+                    (getattr(o.intent, "source", None) == SOURCE and o.intent.underlying is u)
+                    or str(o.order_id) in known)]
+        failed: list[str] = []
+        for o in mine:
+            oid = str(o.order_id)
+            try:
+                await self._system.cancel(oid, None, Venue.HYPERLIQUID)
+            except Exception as exc:  # noqa: BLE001 - 취소 실패·결과 모름은 기록만
+                failed.append(oid)
+                self._log.error("[NXT개장] %s Off 취소 실패 #%s(%s) — %s: %s(직접 확인 필요)",
+                                u.value, oid, getattr(o.intent, "tag", ""),
+                                type(exc).__name__, exc)
+                continue
+            self._log.info("[NXT개장] %s Off 취소 요청 #%s(%s)", u.value, oid,
+                           getattr(o.intent, "tag", ""))
+        text = f"개장매매 Off — 감시 {watched}건 종료, 주문 {len(mine)}건 취소 요청"
+        if failed:
+            text += f"(실패 {len(failed)}건: {', '.join('#' + f for f in failed)})"
+        d.note = text
+        if d.fired:  # 발주한 날은 상태줄이 비고를 안 보여 준다 — 결과 목록에 알림 줄로
+            d.results.append(TierResult("entry", 0, "", 0.0, 0.0, info=text, plain=True))
+            d.fired_wall = self._wall()
+
+    async def _cancel_if_off(self, u: Underlying, epoch: int, oid: str, label: str) -> bool:
+        """발주가 오가는 사이 개장매매가 꺼졌으면(세대 번호가 달라짐) 방금 받은 주문을 취소하고
+        True — 부른 쪽은 그 주문에 익절·손절을 걸지 않는다. 취소 실패는 기록만(L11)."""
+        if self._epoch[u] == epoch:
+            return False
+        d = self._day(u)
+
+        def tell(text: str) -> None:  # 화면 상태줄 이력에도(검토 2026-12-01 지적 3)
+            d.note = text
+            d.results.append(TierResult("entry", 0, "", 0.0, 0.0, info=text, plain=True))
+            d.fired, d.fired_wall = True, self._wall()
+
+        try:
+            await self._system.cancel(oid, None, Venue.HYPERLIQUID)
+        except Exception as exc:  # noqa: BLE001 - 취소 실패·결과 모름은 기록만
+            tell(f"개장매매 Off 뒤 접수된 {label} #{oid} 취소 실패 — 체결됐을 수 있음, 직접 확인")
+            self._log.error("[NXT개장] %s Off 뒤 받은 %s #%s 취소 실패 — %s: %s(직접 확인 필요)",
+                            u.value, label, oid, type(exc).__name__, exc)
+            return True
+        tell(f"개장매매 Off 뒤 접수된 {label} #{oid} 취소 요청 — 체결된 수량은 직접 정리")
+        self._log.warning("[NXT개장] %s 개장매매 Off 뒤 받은 %s #%s 취소 요청", u.value, label, oid)
+        return True
 
     def chance_over(self, u: Underlying) -> str | None:
         """오늘 기회가 끝났으면 그 사유(실행 켜기 거부 문구용), 아니면 None — 사용자 2026-10-21
@@ -399,13 +496,24 @@ class NxtOpenEngine:
         d.fired, d.fired_wall = True, self._wall()
         # 판정한 그 틱의 현재가를 넘긴다 — 태스크가 돌기 전에 다른 시세 이벤트가 s_now를 바꿀 수
         # 있다
-        task = asyncio.create_task(self._fire(u, d, plans, d.fired_wall, d.s_now))
+        # 세대 번호는 **띄우는 지금** 잡는다 — 태스크가 돌기 전에 개장매매 Off가 끼어들면 태스크가
+        # 새 번호를 기준으로 잡아 Off 뒤에 주문을 내게 된다(검토 2026-12-01 지적 1)
+        task = asyncio.create_task(
+            self._fire(u, d, plans, d.fired_wall, d.s_now, self._epoch[u]))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
     async def _fire(self, u: Underlying, d: DayState, plans: list[Plan],
-                    decided_wall: float | None = None, s: float | None = None) -> None:
-        """s = 판정한 그 틱의 현재가(§1a 필터 통과값) — 발주 가격은 이것으로 푼다."""
+                    decided_wall: float | None = None, s: float | None = None,
+                    epoch: int | None = None) -> None:
+        """s = 판정한 그 틱의 현재가(§1a 필터 통과값) — 발주 가격은 이것으로 푼다. epoch = 판정한
+        때의 세대 번호(§4d) — 그 사이 개장매매가 꺼졌으면 내지 않는다."""
+        if epoch is None:
+            epoch = self._epoch[u]
+        if self._epoch[u] != epoch:
+            self._log.warning("[NXT개장] %s 판정 뒤 개장매매 Off — 발주 안 함: %s", u.value,
+                              [_tier_name(p.block, p.index) for p in plans])
+            return
         fx = self._system.usdkrw_spot
         info = self._system.instruments.get((u, Instrument.HL_PERP))
         sz_dec = getattr(info, "sz_decimals", None) if info is not None else None
@@ -422,6 +530,7 @@ class NxtOpenEngine:
             # 자동청산(§4a-2, 2026-11-17): 가격은 전량 체결 뒤 체결평균가로 — 여기선 목표수익률만.
             # 손절률(§4c)도 같이 걸어 둔다
             res.auto_target, res.stop_rate = p.target_profit, p.stop_rate
+            res.stop_delay_s = p.stop_delay_s
             tag = f"{'진입' if p.block == 'entry' else '청산'}{p.index + 1}"
             intents.append(OrderIntent(
                 venue=Venue.HYPERLIQUID, underlying=u, instrument=Instrument.HL_PERP,
@@ -466,6 +575,9 @@ class NxtOpenEngine:
             self._log.info("[NXT개장] %s %s%d %s %s @ %s → %s", u.value,
                            "진입" if r.block == "entry" else "청산", r.index + 1, r.side,
                            r.qty, r.price, r.order_id or f"실패 {r.error}")
+            if r.order_id and await self._cancel_if_off(
+                    u, epoch, str(r.order_id), _tier_name(r.block, r.index)):
+                continue
             if r.order_id and (r.auto_target is not None or r.stop_rate is not None):
                 self._arm_auto_exit(u, d, r)
         self._auto_off(u, d, self.settings(u))  # 발주했으니 오늘은 끝 — 실행 끔
@@ -478,13 +590,15 @@ class NxtOpenEngine:
         oid = str(r.order_id)
         ae = AutoExit(order_id=oid, block=r.block, index=r.index, side=opposite(Side(r.side)),
                       qty=float(r.qty), target_profit=float(r.auto_target or 0.0),
-                      stop_rate=r.stop_rate, stop_price_rate=self.settings(u).stop_price_rate)
+                      stop_rate=r.stop_rate, stop_price_rate=self.settings(u).stop_price_rate,
+                      stop_delay_s=r.stop_delay_s)
         d.auto_exits[oid] = ae
         self._log.info("[NXT개장] %s %s 자동청산 대기 #%s — 전량 체결되면 %s %s @ 평균가 %s%g%%"
-                       " / 손절률 %s",
+                       " / 손절률 %s Dly %s",
                        u.value, _tier_name(r.block, r.index), oid, ae.side.value, ae.qty,
                        "-" if ae.side is Side.BUY else "+", ae.target_profit * 100,
-                       f"{ae.stop_rate * 100:g}%" if ae.stop_rate is not None else "없음")
+                       f"{ae.stop_rate * 100:g}%" if ae.stop_rate is not None else "없음",
+                       f"{ae.stop_delay_s:g}초" if ae.stop_delay_s else "없음")
         done = False
         for fid, qty, price in self._early_fills.pop(oid, []):
             done = ae.add_fill(fid, qty, price) or done
@@ -535,8 +649,9 @@ class NxtOpenEngine:
             return
         ae.tp_sent = True
         if ae.target_profit <= 0:  # 목수률 없는 단(실행 가드가 막지만 방어) — 익절 없이 손절만 본다
+            ae.stop_from = self._clock()  # 낼 익절이 없다 — 지금부터 손절 감시(§4d-5)
             return
-        self._spawn(self._place_auto_exit(u, d, ae))
+        self._spawn(self._place_auto_exit(u, d, ae, self._epoch[u]))
 
     def _check_stops(self, u: Underlying, d: DayState) -> None:
         """손절 조건(§4c-4)을 단마다 — C = A − B > 0 이고 HL 현재가가 체결평균가에서 손절률만큼
@@ -549,6 +664,10 @@ class NxtOpenEngine:
         sz_dec = getattr(info, "sz_decimals", None) if info is not None else None
         for ae in d.auto_exits.values():
             if ae.stop_rate is None or ae.stopped:
+                continue
+            # 익절 주문을 낸 뒤, 그 시각부터 Dly초가 지난 뒤에만 본다(§4d-4·5, 사용자 2026-12-01).
+            # 일부만 체결돼 익절을 아직 안 낸 단은 손절하지 않는다
+            if not stop_armed(ae.stop_from, ae.stop_delay_s, self._clock()):
                 continue
             qty = floor_qty(ae.open_qty(), sz_dec)
             avg = ae.avg_price()
@@ -565,7 +684,7 @@ class NxtOpenEngine:
                 continue
             assert rate is not None
             ae.stopped, ae.stop_qty = True, qty  # 단마다 한 번 — 보내기 전에 잠근다(L11)
-            self._spawn(self._place_stop(u, d, ae, qty, avg, rate, hl_now))
+            self._spawn(self._place_stop(u, d, ae, qty, avg, rate, hl_now, self._epoch[u]))
 
     def _stop_info(self, u: Underlying, d: DayState, ae: AutoExit, text: str) -> None:
         """손절 알림 한 줄(못 낸 사유·취소 실패·손절 뒤 추가 체결) — 로그와 상태줄 이력에. 발주한
@@ -578,7 +697,8 @@ class NxtOpenEngine:
                           ae.order_id, ae.filled, ae.avg_price(), ae.tp_filled)
 
     async def _place_stop(self, u: Underlying, d: DayState, ae: AutoExit, qty: float,
-                          avg: float, rate: float, hl_now: float | None) -> None:
+                          avg: float, rate: float, hl_now: float | None,
+                          epoch: int | None = None) -> None:
         """손절 주문(§4c-5·6·13): 수량 C를 체결평균가 × (1 ± (손절률 + 손절가율))에 GTC 지정가(IOC
         제외). 발주가
         성공하면 곧바로 익절 주문과 전략주문의 남은 미체결을 취소한다(사용자 2026-11-25 답 3·4)."""
@@ -587,6 +707,10 @@ class NxtOpenEngine:
         sz_dec = getattr(info, "sz_decimals", None) if info is not None else None
         price = stop_price(avg, ae.stop_rate or 0.0, rate, ae.side, sz_dec)
         res = TierResult(ae.block, ae.index, ae.side.value, qty, price or 0.0, stop=True)
+        if epoch is None:
+            epoch = self._epoch[u]
+        if self._epoch[u] != epoch:  # 띄운 뒤 개장매매가 꺼짐 — 손절도 내지 않는다(§4d)
+            return
 
         def record() -> None:  # 결과는 응답(또는 실패)이 정해진 뒤에 — 화면이 빈 결과를 안 본다
             d.results.append(res)
@@ -620,6 +744,8 @@ class NxtOpenEngine:
                           qty, price, res.order_id or f"실패 {res.error}")
         if not res.order_id:
             return  # 손절이 안 나갔으면 익절 주문은 그대로 둔다(§4c-6)
+        if await self._cancel_if_off(u, epoch, str(res.order_id), f"{name}손절"):
+            return  # 응답 전 개장매매가 꺼짐 — 손절 주문도 취소하고 끝(익절은 Off가 취소했다)
         ae.stop_order_id = str(res.order_id)  # 접수됨 — 이제부터 익절 주문을 취소해도 된다
         await self._cancel_tp(u, d, ae)
         if ae.filled < ae.qty - 1e-9:
@@ -651,7 +777,25 @@ class NxtOpenEngine:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _place_auto_exit(self, u: Underlying, d: DayState, ae: AutoExit) -> None:
+    async def _place_auto_exit(self, u: Underlying, d: DayState, ae: AutoExit,
+                               epoch: int | None = None) -> None:
+        """익절 주문을 내고, 끝나면(접수·거부·못 냄 어느 쪽이든) 그 시각을 손절 감시의 기준으로
+        잡는다(§4d-4·5 — Dly는 여기서부터 센다). 그 뒤 손절 조건을 한 번 본다. epoch = 띄운 때의
+        세대 번호 — 그 사이 개장매매가 꺼졌으면 내지 않는다."""
+        if epoch is None:
+            epoch = self._epoch[u]
+        if self._epoch[u] != epoch:
+            return
+        try:
+            await self._send_auto_exit(u, d, ae, epoch)
+        finally:
+            if self._epoch[u] == epoch:  # 그 사이 개장매매가 꺼졌으면 감시는 이미 끝났다
+                ae.stop_from = self._clock()
+        if self._epoch[u] == epoch:
+            self._check_stops(u, d)
+
+    async def _send_auto_exit(self, u: Underlying, d: DayState, ae: AutoExit,
+                              epoch: int) -> None:
         """자동청산 주문(§4a-3): 전략주문 수량 전부를 **체결평균가 × (1 ∓ 목표수익률)**(사용자
         2026-11-17 — 매수 내림·매도 올림)에, 반대 방향 GTC 지정가. 자동청산 주문에는 다시 자동청산을
         걸지 않는다."""
@@ -700,6 +844,8 @@ class NxtOpenEngine:
             return
         # 익절 주문번호를 걸어 둔다 — 그 체결이 B(§4c-3). 응답보다 먼저 온 체결이 있으면 합친다
         tp_oid = str(res.order_id)
+        if await self._cancel_if_off(u, epoch, tp_oid, f"{name}청산"):
+            return  # 응답 전 개장매매가 꺼짐 — 방금 걸린 익절 주문을 취소하고 끝
         ae.tp_order_id = tp_oid
         d.tp_orders[tp_oid] = ae.order_id
         for fid, qty, _px in self._early_fills.pop(tp_oid, []):
@@ -719,6 +865,7 @@ class NxtOpenEngine:
             self._auto_off(u, d, st)  # 시세 이벤트가 없어도 화면 갱신 때 시각이 지났으면 끈다
             out[u.value] = {
                 "run_entry": st.run_entry, "run_exit": st.run_exit, "ref_qty": st.ref_qty,
+                "enabled": st.enabled,  # 개장매매 On/Off(§4d)
                 "window": window_state(self._clock(), d.t0, st.start_s, st.end_s),
                 "t0": _hms(d.t0_wall) if d.t0_wall else None,
                 "t0_rejected": d.t0_rejected,
@@ -746,7 +893,11 @@ class NxtOpenEngine:
                                "side": a.side.value, "qty": a.qty, "filled": a.filled,
                                "tp_order_id": a.tp_order_id, "tp_filled": a.tp_filled,
                                "open": a.open_qty(), "avg": a.avg_price(),
-                               "stop_rate": a.stop_rate, "stopped": a.stopped}
+                               "stop_rate": a.stop_rate, "stopped": a.stopped,
+                               "stop_delay_s": a.stop_delay_s,
+                               # 손절 감시 중인가(익절 발주 뒤 Dly 경과, §4d)
+                               "stop_armed": stop_armed(a.stop_from, a.stop_delay_s,
+                                                        self._clock())}
                               for a in d.auto_exits.values()],
                 # 리스크 방지(§4b) — 기준가·한도·지금 HL 현재가
                 "hl_base": d.hl_base,

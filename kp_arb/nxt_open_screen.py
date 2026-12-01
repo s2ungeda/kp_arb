@@ -98,27 +98,52 @@ def row_complete(spread: str, qty: str, price: str) -> bool:
     return frac_of(spread) is not None and qty_of(qty) > 0 and frac_of(price) is not None
 
 
+def dly_of(text: str) -> float | None:
+    """Dly(초) 칸 → 초(§4d, 사용자 2026-12-01: 0.1 = 100ms). 0보다 커야 동작 — 빈칸·0은 None."""
+    try:
+        v = float(text.strip())
+    except ValueError:
+        return None
+    return v if v > 0 else None
+
+
+def dly_text(sec: Any) -> str:
+    """Dly(초) → 칸 글. 없음·0은 빈칸, 0.5는 "0.5", 2.0은 "2"."""
+    if not isinstance(sec, int | float) or isinstance(sec, bool) or sec <= 0:
+        return ""
+    return f"{float(sec):.3f}".rstrip("0").rstrip(".")
+
+
+def row_stop_on(row: tuple[Any, ...]) -> bool:
+    """행의 '손절' 체크(7번째 값) — 없으면 켜진 것으로(2026-12-01 전 모양의 행)."""
+    return bool(row[6]) if len(row) > 6 else True
+
+
 def missing_rates_text(rows: list[tuple[Any, ...]], label: str,
                        stop_price_rate: str | None = None) -> str | None:
     """실행 켜기 전 알림 글(§4c-13, 사용자 2026-11-25 "목수율, 손절율 빈칸이면 사용자 알림 주고
     실행 X") — 완전한 단(Sprd·수량·주문가)에 목수률이나 손절률이 비었으면(0도 빈칸) 그 단과 빈 칸
     이름, 없으면 None. 반만 채운 단은 판정에서 빠지는 단이라 보지 않는다. stop_price_rate(윗줄
     손절가율 칸 글)를 주면 그것이 빈 것도 같이 알린다(사용자 같은 날 "손절가율도 빈칸이면 알림
-    띄우고 실행 X") — 완전한 단이 있을 때만. 순수."""
+    띄우고 실행 X") — 완전한 단이 있을 때만. **'손절' 체크를 끈 단은 손절률을 보지 않고, 손절을 켠
+    완전한 단이 하나도 없으면 손절가율도 보지 않는다**(§4d, 사용자 2026-12-01). 순수."""
     def _empty(row: tuple[Any, ...], i: int) -> bool:
         v = frac_of(str(row[i])) if len(row) > i else None
         return v is None or v <= 0
 
     bad: list[str] = []
-    complete = 0
+    stops = 0  # 손절을 켠 완전한 단 수
     for i, row in enumerate(rows):
         if not row_complete(*row[:3]):
             continue
-        complete += 1
-        names = [name for col, name in ((3, "목수률"), (4, "손절률")) if _empty(row, col)]
+        cols = [(3, "목수률")]
+        if row_stop_on(row):
+            stops += 1
+            cols.append((4, "손절률"))
+        names = [name for col, name in cols if _empty(row, col)]
         if names:
             bad.append(f"{label}{i + 1} {'·'.join(names)}")
-    if stop_price_rate is not None and complete and _empty((stop_price_rate,), 0):
+    if stop_price_rate is not None and stops and _empty((stop_price_rate,), 0):
         bad.append("손절가율")
     if not bad:
         return None
@@ -128,7 +153,8 @@ def missing_rates_text(rows: list[tuple[Any, ...]], label: str,
 def tiers_payload(rows: list[tuple[Any, ...]]) -> list[dict[str, Any]]:
     """표 입력 3행 → 코어 설정 dict 목록. 행 = (스프레드 %, 수량, 주문가격 %[, 목표수익률 %,
     손절률 %]) — 목표수익률은 2026-11-17부터(옛 청산가 칸 자리), 손절률은 2026-11-25부터(§4c,
-    옛 자동청산 체크 자리 — 체크는 폐지, 항상 자동청산). 둘 다 양수 %만(0·빈칸은 없음)."""
+    옛 자동청산 체크 자리 — 체크는 폐지, 항상 자동청산). 둘 다 양수 %만(0·빈칸은 없음).
+    2026-12-01(§4d): 6번째 = Dly(초) 글(0보다 클 때만 값), 7번째 = '손절' 체크(없으면 켬)."""
 
     def _pos(row: tuple[Any, ...], i: int) -> float | None:
         v = frac_of(str(row[i])) if len(row) > i else None
@@ -138,7 +164,9 @@ def tiers_payload(rows: list[tuple[Any, ...]]) -> list[dict[str, Any]]:
     for row in rows:
         spread, qty, price = row[0], row[1], row[2]
         out.append({"spread": frac_of(spread), "qty": qty_of(qty), "price_spread": frac_of(price),
-                    "target_profit": _pos(row, 3), "stop_rate": _pos(row, 4)})
+                    "target_profit": _pos(row, 3), "stop_rate": _pos(row, 4),
+                    "stop_delay_s": dly_of(str(row[5])) if len(row) > 5 else None,
+                    "stop_on": row_stop_on(row)})
     return out
 
 
@@ -176,6 +204,9 @@ def results_summary(results: list[dict[str, Any]]) -> str:
     """발주 결과 한 줄(상태줄용) — 결과 열은 없앴다(사용자 2026-10-20 목업)."""
     parts: list[str] = []
     for r in results:
+        if r.get("plain") and r.get("info"):  # 단과 무관한 알림 줄(개장매매 Off, §4d) — 글 그대로
+            parts.append(str(r["info"]))
+            continue
         name = f"{'진입' if r.get('block') == 'entry' else '청산'}{int(r.get('index', 0)) + 1}"
         if r.get("auto"):  # 자동청산 주문(§4a, 2026-10-29) — "진입1청산 #124 100@1294.4"
             name += "청산"
@@ -260,7 +291,7 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
     from . import win_state
     from .core_client import core_request, run_state_feed, screen_log, watch_parent_exit
     from .ui_close import attach_auto_close, main_closing
-    from .ui_dialog import show_message
+    from .ui_dialog import ask_yes_no, show_message
     from .ui_fields import is_decimal_text, is_int_text, is_time_text, is_unsigned_decimal_text
     from .ui_status import StallBanner, StatusCombo, log_tk_errors, ls_stalled
 
@@ -314,6 +345,15 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
                               state="readonly")
     w["under"].set(NAMES[UNDERLYINGS[0]])
     w["under"].pack(side="left", padx=(0, 4))
+    # 개장매매 On/Off(§4d, 사용자 2026-12-01) — 종목마다. 끄면 HL매도/HL매수 버튼이 잠기고, 코어가
+    # 그 종목의 개장매매를 멈추고 나가 있는 주문을 다 취소한다
+    w["proc_var"] = tk.BooleanVar(value=False)  # 처음엔 Off(사용자 2026-12-01)
+    # 글은 상태대로 "On"/"Off", 켜진 동안 윗줄 바탕이 노랑(사용자 2026-12-01) — paint_proc
+    w["top"] = top
+    w["proc"] = tk.Checkbutton(top, text="On", width=4, anchor="w", variable=w["proc_var"],
+                               command=lambda: toggle_proc())
+    # 같은 줄 맨 오른쪽(사용자 2026-12-01) — 창을 넓혀도 오른쪽 끝에 붙는다
+    w["proc"].pack(side="right", padx=(10, 2))
     # HL 호가단위(틱 머지) — 코어 공용 값(hl_merge)을 글자로만. 바꾸는 콤보는 일반주문창 한 곳뿐
     # (사용자 2026-10-30).
     w["agg"] = tk.Label(top, text="-", fg="black", bg="white", relief="solid", bd=1, width=5)
@@ -370,10 +410,11 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
     # 목수률 = 목표수익률(주문가 옆 입력, 양수 % — 2026-11-17, 옛 청산가 자리; 헤더는 사용자 "줄여서
     # 다른 칸과 폭을 맞추자")·손절률(목수률 옆, 같은 크기 — 사용자 2026-11-25 §4c). 자동청산 체크
     # 열은 2026-11-25 폐지(항상 자동청산)
-    heads = ("Sprd", "수량", "주문가", "목수률", "손절률", "역산가", "실행")  # Sprd = 체결쏴 표기
-    widths = (5, 6, 5, 5, 5, 8, 7)   # 입력칸 폭은 체결쏴 세트 행과 같게(5·6·5), 역산가 8(1,303.50)
-    head_w = (7, 7, 7, 7, 7, 8, 7)   # 헤더 폭이 곧 칸 폭(입력칸은 nsew로 채움 — 체결쏴와 같음)
-    col_px, col_run = 5, 6
+    # 2026-12-01(§4d): 손절률 옆 Dly(초)(익절 발주 뒤 이 시간이 지나야 손절 감시)·'손절' 체크
+    heads = ("Sprd", "수량", "주문가", "목수률", "손절률", "Dly(초)", "손절", "역산가", "실행")
+    widths = (5, 6, 5, 5, 5, 5, 3, 8, 7)   # 입력칸 폭은 체결쏴 세트 행과 같게, 역산가 8(1,303.50)
+    head_w = (7, 7, 7, 7, 7, 7, 4, 8, 7)   # 헤더 폭이 곧 칸 폭(입력칸은 nsew로 채움)
+    col_dly, col_stop_on, col_px, col_run = 5, 6, 7, 8
     gap_col = len(heads)       # 두 세트 사이 빈 열
     w["px"] = {}
     w["rows"] = {}
@@ -409,7 +450,7 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
             # 부호 없는 소수 검사
             for c, key, vc in ((0, "spread", vcmd_dec), (1, "qty", vcmd_qty),
                                (2, "price", vcmd_dec), (3, "exit_price", vcmd_qty),
-                               (4, "stop", vcmd_qty)):
+                               (4, "stop", vcmd_qty), (col_dly, "dly", vcmd_qty)):
                 e = tk.Entry(tbl, width=widths[c], justify="right", validate="key",
                              validatecommand=vc, font=T.FONT_NUM_LG,
                              disabledforeground="black", disabledbackground="#f0f0f0")
@@ -417,6 +458,11 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
                 # 저장은 실행 켤 때·'적'·종목 바꿀 때·창 닫을 때(체결쏴 결정 74 방식, 사용자
                 # 2026-10-26 "바꿔") — Enter·칸 이동은 아무 일도 안 한다
                 cells[key] = e
+            # '손절' 체크(§4d) — 끄면 그 단은 손절 주문을 내지 않는다. 기본 켬
+            cells["stop_on_var"] = tk.BooleanVar(value=True)
+            cells["stop_on"] = tk.Checkbutton(tbl, variable=cells["stop_on_var"], padx=0, pady=0,
+                                              bd=0, highlightthickness=0)
+            cells["stop_on"].grid(row=r, column=base + col_stop_on, padx=1, pady=1)
             # 역산가 — 주문가 옆 표시 칸(입력 아님, 테두리 없는 회색 글). 그 세트의 실행이 켜진
             # 동안만 갱신하고 꺼지면 마지막 값을 둔다(사용자 2026-10-21·22).
             lbl = tk.Label(tbl, text="-", width=widths[col_px], anchor="e", fg="gray25",
@@ -489,7 +535,8 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
     def rows_of(block: str) -> list[tuple[Any, ...]]:
         return [(w["rows"][(block, i)]["spread"].get(), w["rows"][(block, i)]["qty"].get(),
                  w["rows"][(block, i)]["price"].get(), w["rows"][(block, i)]["exit_price"].get(),
-                 w["rows"][(block, i)]["stop"].get()) for i in range(TIERS)]
+                 w["rows"][(block, i)]["stop"].get(), w["rows"][(block, i)]["dly"].get(),
+                 bool(w["rows"][(block, i)]["stop_on_var"].get())) for i in range(TIERS)]
 
     def payload_of(u: Underlying) -> dict[str, Any]:
         return settings_payload(u, w["open"].get(), w["start"].get(), w["end"].get(),
@@ -556,7 +603,7 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
             complete = row_complete(cells["spread"].get(), cells["qty"].get(),
                                     cells["price"].get())
             lock = row_locked(on, complete, (block, i) in w["fired"])
-            for key in ("spread", "qty", "price", "exit_price", "stop"):
+            for key in ("spread", "qty", "price", "exit_price", "stop", "dly", "stop_on"):
                 cells[key].config(state="disabled" if lock else "normal")
 
     def toggle_run(block: str) -> None:
@@ -590,6 +637,51 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
 
     for block in ("entry", "exit"):
         w["run"][block].config(command=partial(toggle_run, block))
+
+    def paint_proc(on: bool) -> None:
+        """개장매매 On/Off 표시 — 체크와 HL매도/HL매수 버튼 잠금(Off면 못 누름). 바뀔 때만."""
+        if w.get("proc_painted") is on:
+            return
+        w["proc_painted"] = on
+        w["proc_var"].set(on)
+        # 글은 상태대로 "On" 또는 "Off" 하나만(사용자 2026-12-01) — 폭은 고정해 글이 바뀌어도
+        # 자리가 안 움직인다
+        w["proc"].config(text="On" if on else "Off")
+        for block in ("entry", "exit"):
+            w["run"][block].config(state="normal" if on else "disabled")
+        # 켜진 동안 윗줄 바탕 노랑(사용자 2026-12-01) — 틀·글자·체크박스만(입력칸·호가단위 상자는
+        # 흰 바탕 그대로)
+        bg = T.C_HILITE_BG if on else "SystemButtonFace"
+        w["top"].config(bg=bg)
+        for child in w["top"].winfo_children():
+            if child is w["agg"]:
+                continue
+            if isinstance(child, tk.Checkbutton):
+                child.config(bg=bg, activebackground=bg)
+            elif isinstance(child, tk.Label):
+                child.config(bg=bg)
+
+    paint_proc(False)  # 처음엔 Off(사용자 2026-12-01 "접속 후 상태는 기본으로 Off") — 코어 상태가
+    # 오면 그걸로 맞춘다
+
+    def toggle_proc() -> None:
+        """개장매매 체크(§4d) — 끌 때는 확인창(주문 취소·감시 종료라 되돌릴 수 없다)."""
+        value = bool(w["proc_var"].get())
+        name = NAMES[cur["u"]]
+        if not value and not preview and not ask_yes_no(
+                root, "NXT 개장 매매",
+                f"{name} 개장매매를 끕니다.\n나가 있는 주문을 모두 취소하고 익절·손절 감시를 "
+                "끝냅니다.\n남은 포지션은 직접 정리하세요. 끌까요?"):
+            w["proc_var"].set(True)
+            return
+        paint_proc(value)
+        if not value:  # 끄면 실행 버튼 표시도 같이 끈다(코어가 실행을 끈다)
+            for block in ("entry", "exit"):
+                paint_run(block, False)
+                w["run_hold"][block] = time.time() + 2.0
+        w["proc_hold"] = time.time() + 2.0
+        send({"cmd": "nxt_open_enable", "underlying": cur["u"].value, "value": value},
+             f"개장매매 {'On' if value else 'Off'}")
 
     def save_current() -> None:
         u = cur["u"]
@@ -635,8 +727,10 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
                                 ("qty", qty_text(t.get("qty"))),
                                 ("price", pct_text(t.get("price_spread"))),
                                 ("exit_price", pct_text(t.get("target_profit"))),
-                                ("stop", pct_text(t.get("stop_rate")))):
+                                ("stop", pct_text(t.get("stop_rate"))),
+                                ("dly", dly_text(t.get("stop_delay_s")))):
                     set_entry(cells[ck], val)
+                cells["stop_on_var"].set(bool(t.get("stop_on", True)))
         cur["loaded"] = True
 
     def on_under_change(_e: object = None) -> None:
@@ -644,6 +738,7 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
             save_current()  # (아직 코어 값을 못 받았으면 빈 칸을 저장해 지우는 일이 없게)
         u = BY_NAME.get(w["under"].get(), UNDERLYINGS[0])
         cur["u"], cur["loaded"] = u, False
+        w["proc_hold"] = 0.0  # 앞 종목의 On/Off 보류를 새 종목에 끌고 오지 않는다(검토 지적 7)
         w["agg"].config(text="-")
         if u in local:
             load_inputs(local[u])  # 화면이 기억한 값 먼저, 코어 값은 다음 갱신에서
@@ -676,6 +771,8 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
                     w["px"][(block, i)].config(text="-" if px is None else f"{px:,.2f}")
             if live and time.time() > w["run_hold"].get(block, 0.0):
                 paint_run(block, bool(live.get(f"run_{block}")))  # 보류 뒤엔 코어 상태가 진실
+        if live and time.time() > float(w.get("proc_hold", 0.0)):
+            paint_proc(bool(live.get("enabled", False)))  # 보류 뒤엔 코어 상태가 진실
         fired = {(str(b), int(i)) for b, i in (live.get("fired_tiers") or [])}
         if fired != w["fired"]:  # 발주된 단이 생기면 그 단의 입력을 푼다(사용자 2026-10-23)
             w["fired"] = fired
@@ -689,6 +786,11 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
                     set_status(f"{label}: 코어 미접속", err=True)
                 elif not result.get("ok"):
                     set_status(f"{label} 거부: {'; '.join(result.get('errors', []))}", err=True)
+                if label == "개장매매 Off" and (result is None or not result.get("ok")):
+                    # 끄기가 코어에 닿지 못했다 — 상태줄 한 줄로는 꺼진 줄 알기 쉽다(검토 지적 6)
+                    show_message(root, "NXT 개장 매매",
+                                 "개장매매 Off가 코어에 전달되지 않았습니다.\n"
+                                 "주문·감시는 그대로입니다. 코어 연결을 확인하고 다시 끄세요.")
                 else:
                     set_status(label)
         except queue.Empty:

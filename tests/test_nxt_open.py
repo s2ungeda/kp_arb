@@ -112,6 +112,7 @@ def _settings() -> NxtOpenSettings:
     st.entries = [Tier(0.012, 100, 0.009), Tier(0.010, 100, 0.007), Tier(0.008, 100, 0.005)]
     st.exits = [Tier(-0.004, 100, -0.002), Tier(-0.008, 100, -0.006), Tier(-0.010, 100, -0.008)]
     st.run_entry = st.run_exit = True
+    st.enabled = True  # 개장매매 On(§4d) — 기본은 Off
     return st
 
 
@@ -315,7 +316,7 @@ def test_auto_exit_and_range_block_pure() -> None:
     # §4a: 판정 결과(Plan)에 그 단의 목표수익률·손절률이 실린다(11-25 체크 폐지 — 목수률이 있으면
     # 항상); 반대 방향; 체결 누적
     st = NxtOpenSettings()
-    st.run_entry = True
+    st.run_entry = st.enabled = True
     st.entries = [Tier(0.010, 100, 0.009, 0.002, 0.01), Tier(0.008, 50, 0.007, 0.001),
                   Tier(0.006, 10, 0.005)]
     plans = judge(0.012, None, st)
@@ -411,3 +412,62 @@ def test_quote_filter_conditions_in_order() -> None:
     assert filter_settings_error(st) == "호가 필터 값 없음: 최소호가스프레드"
     st.min_spread = 0.003
     assert filter_settings_error(st) is None
+
+
+# --- 2026-12-01(§4d): 손절 딜레이(Dly)·'손절' 체크·개장매매 On/Off ---
+
+def test_stop_armed_needs_take_profit_time_and_delay() -> None:
+    from kp_arb.nxt_open import stop_armed
+
+    assert not stop_armed(None, None, 100.0)          # 익절을 아직 안 냄 → 손절 안 함
+    assert not stop_armed(None, 2.0, 100.0)
+    assert stop_armed(100.0, None, 100.0)             # 딜레이 없음 → 바로
+    assert stop_armed(100.0, 0.0, 100.0)
+    assert not stop_armed(100.0, 0.1, 100.05)         # 0.1초 = 100ms
+    assert stop_armed(100.0, 0.1, 100.1)
+    assert stop_armed(100.0, -1.0, 100.0)             # 0 이하는 딜레이 없음
+
+
+def test_tier_delay_and_stop_check_roundtrip_and_guards() -> None:
+    from kp_arb.nxt_open import (
+        NxtOpenSettings,
+        Tier,
+        apply_settings,
+        judge,
+        run_block_error,
+        settings_from_dict,
+        stop_settings_error,
+    )
+
+    st = settings_from_dict({"enabled": True, "entries": [
+        {"spread": 0.012, "qty": 100, "price_spread": 0.009, "target_profit": 0.002,
+         "stop_rate": 0.01, "stop_delay_s": 0.1, "stop_on": False},
+        {"spread": 0.010, "qty": 100, "price_spread": 0.007, "stop_delay_s": 0}]})
+    assert st.enabled is False  # 저장돼 있어도 복원하지 않는다 — 항상 Off로 시작
+    assert (st.entries[0].stop_delay_s, st.entries[0].stop_on) == (0.1, False)
+    assert (st.entries[1].stop_delay_s, st.entries[1].stop_on) == (None, True)  # 0은 없음, 기본 켬
+    assert settings_from_dict({}).enabled is False and NxtOpenSettings().enabled is False
+    # 가드: 손절을 끈 단은 손절률을 안 본다 / 손절가율도 손절을 켠 단이 있을 때만
+    off = [Tier(0.012, 100, 0.009, 0.002, None, stop_on=False)]
+    assert run_block_error(off, "진입") is None
+    assert run_block_error([Tier(0.012, 100, 0.009, 0.002, None)], "진입") == "진입1 손절률 없음"
+    s2 = NxtOpenSettings()
+    s2.entries = [Tier(0.012, 100, 0.009, 0.002, 0.01, stop_on=False)]
+    assert stop_settings_error(s2) is None
+    s2.entries[0].stop_on = True
+    assert stop_settings_error(s2) == "손절가율 없음"
+    # 판정: 손절을 끈 단은 손절률 없이, Dly는 그대로 실린다. 개장매매 Off면 판정 없음
+    s2.entries = [Tier(0.012, 100, 0.009, 0.002, 0.01, stop_delay_s=0.5, stop_on=False),
+                  Tier(0.010, 100, 0.007, 0.002, 0.02, stop_delay_s=1.5)]
+    s2.run_entry = s2.enabled = True
+    plans = judge(0.02, None, s2)
+    assert [(p.stop_rate, p.stop_delay_s) for p in plans] == [(None, 0.5), (0.02, 1.5)]
+    s2.enabled = False
+    assert judge(0.02, None, s2) == []
+    # 저장: Dly 음수는 거부, 설정 명령은 enabled를 바꾸지 않는다
+    s3 = NxtOpenSettings()
+    row = {"spread": 0.012, "qty": 100, "price_spread": 0.009, "stop_delay_s": -1}
+    assert apply_settings(s3, {"entries": [row]}) == ["Dly는 0 이상"]
+    s3.enabled = True
+    assert apply_settings(s3, {"entries": [{**row, "stop_delay_s": 0.3}]}) == []
+    assert s3.entries[0].stop_delay_s == 0.3 and s3.enabled is True
