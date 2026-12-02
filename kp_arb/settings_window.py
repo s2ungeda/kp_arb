@@ -241,6 +241,14 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
         qs_vars[key] = tk.BooleanVar(value=False)
         tk.Checkbutton(qs_frame, text=name, variable=qs_vars[key], anchor="w").pack(
             side="left", padx=(0, 10))
+    # LS 시세 지연 기준(DESIGN-quote-lag §4, 사용자 2026-12-02) — 현재 시세 지연(지연 − 최근 30분
+    # 최소)이 이 값 이상이면 "지연 중"(지금은 판단·리포트만, 주문은 안 막는다). 0 = 판단 안 함.
+    tk.Label(qs_frame, text="시세 지연 기준").pack(side="left", padx=(14, 0))
+    e_lag = tk.Entry(qs_frame, width=5, justify="right", font=T.FONT_NUM)
+    e_lag.insert(0, "0")
+    e_lag.pack(side="left", padx=(4, 0))
+    tk.Label(qs_frame, text="초  0 = 판단 안 함, 2초 이상", fg=T.C_MUTED).pack(
+        side="left", padx=(2, 0))
     # 알람 3줄 — [체크박스] 이벤트명  [wav 경로]  [찾아보기] [듣기]
     tk.Label(form, text="알람 (wav)").grid(row=11, column=0, sticky="w", pady=(10, 2))
     rows: dict[str, dict[str, Any]] = {}
@@ -324,8 +332,12 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
             eq_rate = float(e_eq_rate.get().strip() or "0") / 100.0
             dividend = {key: {month: float(e_div[(key, month)].get().strip() or "0") / 100.0
                               for month in ("near", "next")} for key, _n in QUOTE_SYMBOLS}
+            lag_limit = float(e_lag.get().strip() or "0")
         except ValueError:
-            set_status("한도·이자율·배당율은 숫자로 입력하세요", err=True)
+            set_status("한도·이자율·배당율·시세 지연 기준은 숫자로 입력하세요", err=True)
+            return
+        if lag_limit < 0 or 0 < lag_limit < 2:
+            set_status("시세 지연 기준은 0(판단 안 함) 또는 2초 이상으로 입력하세요", err=True)
             return
         if any(q < 0 or q >= 1 for months in dividend.values() for q in months.values()):
             set_status("배당율은 0 이상 100 미만(%)으로 입력하세요", err=True)
@@ -356,7 +368,8 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
             "fx_carry_rate": fx_rate, "eq_carry_rate": eq_rate,
             "fx_fut_start": spot_s, "fx_fut_end": spot_e,
             "fx_fut_start2": spot_s2, "fx_fut_end2": spot_e2,
-            "quote_probe": bool(var_probe.get()), "dividend": dividend}
+            "quote_probe": bool(var_probe.get()), "dividend": dividend,
+            "quote_lag_limit_s": lag_limit}
         if cb_fx.get():  # 콤보가 비었으면(코어 시세 미접속) 월물 설정은 건드리지 않는다
             payload["fx_futures_code"] = fx_month_code(cb_fx.get())
         for key, r in rows.items():
@@ -422,6 +435,8 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
                 entry.delete(0, "end")
                 entry.insert(0, str(settings.get(key) or default))
             var_probe.set(bool(settings.get("quote_probe", False)))
+            e_lag.delete(0, "end")
+            e_lag.insert(0, f"{float(settings.get('quote_lag_limit_s', 2) or 0):g}")
             for key, r in rows.items():
                 snd = settings.get(key) or {}
                 r["var"].set(bool(snd.get("enabled", False)))

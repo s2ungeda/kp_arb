@@ -1940,36 +1940,31 @@ async def test_ls_place_replays_pending_with_account() -> None:
     assert calls == [(oid, Account.KR_DERIV, Venue.LS)]
 
 
-def test_ls_quote_lag_ms_from_hotime() -> None:
-    # LS 호가 수신 지연(사용자 2026-10-27): 거래소 호가시각 HHMMSS 대비 자정 기준 초
-    from kp_arb.bootstrap import ls_quote_lag_ms, tod_seconds
-
-    tod = 9 * 3600 + 0 * 60 + 5.25           # 09:00:05.25
-    assert ls_quote_lag_ms(90004.0, tod) == 1250.0
-    assert ls_quote_lag_ms(90006.0, tod) == -750.0   # 거래소 시계가 앞서면 음수(시계 오차)
-    assert ls_quote_lag_ms(0.0, tod) is None         # hotime 없음
-    assert ls_quote_lag_ms(250000.0, tod) is None    # HHMMSS 범위 밖(epoch ms 등)
+def test_fan_quote_feeds_quote_lag_monitor(caplog: pytest.LogCaptureFixture) -> None:
+    # LS 시세 지연 감시(DESIGN-quote-lag, 사용자 2026-12-02 — 옛 10분 줄을 대신함):
+    # 주식 통합호가·주식선물 호가만 넣고(주식 KRX/NXT 벌·HL은 안 셈), 지연 시작은 로그 한 줄
     import time as _t
-
-    now = _t.mktime((2026, 10, 27, 9, 0, 5, 0, 0, -1)) + 0.5
-    assert abs(tod_seconds(now) - (9 * 3600 + 5.5)) < 1e-6
-
-
-def test_fan_quote_logs_ls_lag_per_window(caplog: pytest.LogCaptureFixture) -> None:
-    # 10분 창이 차면 한 줄(최대 3초 이상이면 WARNING), HL 호가는 세지 않는다
-    import time as _t
-
-    from kp_arb.bootstrap import LagMeter
 
     system, _, _ = _system([])
-    system._ls_lag = LagMeter(window_s=0.4)   # 창을 0.4초로 — 두 번째 건(0.5초 뒤)에서 집계
-    base = _t.mktime((2026, 10, 27, 9, 0, 10, 0, 0, -1))
-    with caplog.at_level("INFO", logger="kp_arb.bootstrap"):
-        system._note_ls_quote_lag(90009.0, base)          # 1초 늦음
-        system._note_ls_quote_lag(90006.0, base + 0.5)    # 4.5초 늦음 → 창 마감
-    recs = [r for r in caplog.records if "LS 호가 수신 지연" in r.message]
-    assert len(recs) == 1 and recs[0].levelname == "WARNING"
-    assert "10분 2건 평균 2.8s 최대 4.5s" in recs[0].message
+    system.set_quote_lag_limit(2.0)
+    base = _t.mktime((2026, 12, 2, 9, 0, 10, 0, 0, -1))
+
+    def q(market: str, hotime: float, inst: Instrument = Instrument.KR_STOCK) -> Quote:
+        return Quote(underlying=SAMSUNG, instrument=inst, bid=1.0, ask=2.0, ts=hotime,
+                     market=market)
+
+    with caplog.at_level("WARNING", logger="kp_arb.bootstrap"):
+        for i in range(20):                                 # 바닥 표본 20건 — 지연 0.0~0.95초
+            system._note_ls_quote_lag(q("uni", 90010.0), base + i * 0.05)
+        system._note_ls_quote_lag(q("krx", 90000.0), base + 1.0)   # KRX 벌 — 안 셈
+        system._note_ls_quote_lag(q("hl", 90000.0), base + 1.0)    # HL — 안 셈
+        assert system.quote_lag.snapshot()["samsung"]["주식"]["late"] is False
+        system._note_ls_quote_lag(q("uni", 90010.0), base + 3.0)   # 3초 늦음 → 지연 중
+    snap = system.quote_lag.snapshot()["samsung"]
+    assert set(snap) == {"주식"} and snap["주식"] == {
+        "lag": 3.0, "floor": 0.0, "over": 3.0, "late": True}
+    recs = [r.message for r in caplog.records if "시세 지연" in r.message]
+    assert recs == ["시세 지연 시작 samsung 주식 — 지연 3.000s 바닥 0.000s (기준 2.000s)"]
 
 
 def test_weighted_quote_price_formula() -> None:

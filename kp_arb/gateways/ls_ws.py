@@ -41,8 +41,11 @@ STOCK_TRADE_TRS: tuple[str, ...] = ("S3_", "NS3", "US3")  # 체결: KRX/NXT/통�
 # 종목·월물에 따라 바뀌는 시세 TR — apply_plan(§9)이 다루는 범위. 종목과 무관한 CUR·JIF·통보는 밖.
 # 주식 호가는 통합(UH1) 하나(2026-10-27 오후) — 단계별 KRX·NXT·통합 잔량이 따로 와 한 건에서
 # Quote 셋(uni/krx/nxt)을 만든다. H1_/NH1은 더 안 쓰지만 남은 등록을 지우도록 계획 범위엔 둔다.
+# DC0(야간 원달러선물)는 11-04에 계획(quote_plan)에 되살리면서 여기를 빠뜨려, 2초마다 "없음 → 등록"
+# 으로 판정되고 월물을 바꿔도 해제되지 않았다(운영 로그 하루 2만5천 줄, 2026-12-01 수정).
+# 계획이 내는 TR은 전부 여기 있어야 한다 — tests/test_quote_plan이 대조한다.
 PLAN_TRS: frozenset[str] = frozenset({"NS3", "UYS", "UH1", "H1_", "NH1", "VI_", "UVI", "JH0", "YJC",
-                                      "FC9", "YF9", "JX0"})
+                                      "FC9", "DC0", "YF9", "JX0"})
 UNIFIED_QUOTE_TR = "UH1"
 # UH1 Quote 셋 — (market, 잔량 칸 접두). krx/nxt는 그 거래소 잔량이 0보다 큰 첫 단계가 1호가.
 UNIFIED_MARKETS: tuple[tuple[str, str], ...] = (("uni", "unt_"), ("krx", "krx_"), ("nxt", "nxt_"))

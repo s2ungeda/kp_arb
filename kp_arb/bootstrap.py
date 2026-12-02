@@ -65,6 +65,8 @@ from .limits import (
 )
 from .market_hours import MarketCalendar
 from .order_book import OrderBook, OrderKey, TrackedOrder
+from .quote_lag import QuoteLagMonitor
+from .quote_lag import kind_of as lag_kind_of
 from .quote_plan import FX_EXPECTED_TR, FX_NIGHT_TRADE_TR, FX_TRADE_TR, QuotePlanInput, plan
 from .risk import RiskManager, RiskState
 from .routing import account_for
@@ -247,27 +249,6 @@ class LagMeter:
         return out
 
 
-def tod_seconds(now: float) -> float:
-    """epoch 초 → 그 PC 지역시각의 자정 기준 초(소수 포함)."""
-    import time as _t
-
-    lt = _t.localtime(now)
-    return lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec + (now - int(now))
-
-
-def ls_quote_lag_ms(hotime: float, now_tod_s: float) -> float | None:
-    """LS 호가 수신 지연(ms) — 거래소 호가시각 hotime(HHMMSS, 초 단위) 대비 수신 시각(자정 기준
-    초). hotime이 없거나(0) HHMMSS 범위 밖이면 None. 초 단위라 ±1초는 시계 오차 범위.
-    DESIGN-ls-xing §9 시세 지연 진단(사용자 2026-10-27). 순수."""
-    if hotime <= 0 or hotime >= 240000:
-        return None
-    h = int(hotime)
-    sec = (h // 10000) * 3600 + (h // 100 % 100) * 60 + h % 100
-    if sec >= 86400:
-        return None
-    return (now_tod_s - sec) * 1000.0
-
-
 def _bump_row_seq(obj: Any) -> int:
     """체결·취소·거부 행 일련번호(전체 공용, 최신일수록 큼) — obj의 `_row_seq`를 1 올려 돌려준다.
     테스트가 SimpleNamespace를 self로 쓰는 경로도 있어 속성이 없으면 0에서 시작."""
@@ -419,8 +400,9 @@ class LiveSystem:
         self.hl_trades: dict[Underlying, deque[dict[str, Any]]] = {}
         # HL 체결 수신 지연 집계 — 10분 창(사용자 2026-09-29: 10초마다 찍히면 로그가 넘침)
         self._hl_lag = LagMeter(window_s=600.0)
-        # LS 호가 수신 지연 집계(거래소 호가시각 hotime 대비) — 같은 10분 창(사용자 2026-10-27)
-        self._ls_lag = LagMeter(window_s=600.0)
+        # LS 시세 지연 감시(DESIGN-quote-lag, 사용자 2026-12-02) — 종목·시세 종류별 판단 + 1분 집계.
+        # 옛 10분 줄("LS 호가 수신 지연")을 대신한다. 판단은 주문에 영향을 주지 않는다(이번 단계)
+        self.quote_lag = QuoteLagMonitor()
         # 배경 상시 태스크(괴리 CSV 등) — wait()가 기다리는 스트리밍 태스크와 분리, stop()이 취소.
         self._aux_tasks: list[asyncio.Task[None]] = []
         # 안전종료 때 같이 닫을 것(xing COM 세션 등, DESIGN-ls-xing.md) — bootstrap_live가 넣는다
@@ -760,25 +742,23 @@ class LiveSystem:
         """HL 당일 체결액(USDC) — 스냅샷·표시용."""
         return self._hl_filled.total(self._today())
 
-    def _note_ls_quote_lag(self, hotime: float, now: float | None = None) -> None:
-        """LS 호가 1건의 수신 지연을 10분 창에 넣고, 창이 차면 한 줄 남긴다(최대 3초 이상이면
-        WARNING). DESIGN-ls-xing §9 시세 지연 진단 — 큐 카운트가 못 잡는 '서버·망에서 늦게 옴'."""
+    def set_quote_lag_limit(self, limit_s: float) -> None:
+        """시세 지연 기준 N(초) 주입(공통설정 저장·시동 때) — 0 = 판단 안 함(DESIGN-quote-lag)."""
+        self.quote_lag.limit_s = max(0.0, limit_s)
+
+    def _note_ls_quote_lag(self, quote: Quote, now: float | None = None) -> None:
+        """LS 호가 1건을 시세 지연 감시에 넣는다(DESIGN-quote-lag) — 대상(주식 통합호가·주식선물
+        호가)이 아니면 아무것도 안 한다. 지연 시작·해제는 코어 로그 한 줄."""
         import logging as _lg
         import time as _t
 
-        now = _t.time() if now is None else now
-        lag = ls_quote_lag_ms(hotime, tod_seconds(now))
-        if lag is None:
+        kind = lag_kind_of(quote.instrument, quote.market)
+        if kind is None:
             return
-        summary = self._ls_lag.add(lag, now)
-        if summary is None:
-            return
-        n, avg, mx = summary
-        _lg.getLogger("kp_arb.bootstrap").log(
-            _lg.WARNING if mx >= 3000 else _lg.INFO,
-            "LS 호가 수신 지연 — 10분 %d건 평균 %.1fs 최대 %.1fs "
-            "(거래소 호가시각 HHMMSS 대비, 초 단위·PC 시계 오차 포함)",
-            n, avg / 1000.0, mx / 1000.0)
+        out = self.quote_lag.note(quote.underlying, kind, quote.ts,
+                                  _t.time() if now is None else now)
+        if out is not None and out[1] is not None:
+            _lg.getLogger("kp_arb.bootstrap").warning("%s", out[1])
 
     def set_hl_risk_limits(self, price_pct: float, max_qty: float) -> None:
         """리스크 한도 주입(공통설정 저장·시동 때) — DESIGN-settings §1a."""
@@ -1588,11 +1568,8 @@ class LiveSystem:
             self.quotes[(quote.underlying, quote.instrument, quote.market)] = quote
             if quote.instrument is Instrument.KR_STOCK and quote.market == "uni":
                 self._note_stock_last(quote)
-            # LS 호가 지연 계측 — UH1 한 건이 Quote 셋(uni/krx/nxt)으로 갈라져 오므로 주식은 uni만
-            if quote.market != "hl" and not (
-                    quote.instrument in (Instrument.KR_STOCK, Instrument.KR_ETF)
-                    and quote.market != "uni"):
-                self._note_ls_quote_lag(quote.ts)
+            if quote.market != "hl":  # LS 시세 지연 감시(DESIGN-quote-lag) — 대상은 안에서 가른다
+                self._note_ls_quote_lag(quote)
             for handler in self.on_quote:
                 handler(quote)
 

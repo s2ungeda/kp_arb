@@ -177,6 +177,28 @@ async def closed_order_prune_loop(system: Any, engines: Sequence[Any],
             lg.exception("닫힌 주문 정리 실패")
 
 
+async def quote_lag_loop(system: Any, log_dir: Path, every_s: float = 1.0) -> None:
+    """LS 시세 지연 1분 리포트(DESIGN-quote-lag §6) — 1초마다 지난 분을 닫아 나온 줄을
+    logs/quote_lag_날짜.csv에 덧붙인다. 파일 쓰기는 다른 스레드(루프를 막지 않게), 실패는 로그만."""
+    import time as _time
+
+    from .quote_lag import append_rows
+
+    log = logging.getLogger("kp_arb.core")
+    while True:
+        await asyncio.sleep(every_s)
+        monitor = getattr(system, "quote_lag", None)
+        if monitor is None:
+            return
+        rows = monitor.roll(_time.time())
+        if not rows:
+            continue
+        try:
+            await asyncio.to_thread(append_rows, log_dir, rows)
+        except OSError as exc:
+            log.warning("시세 지연 리포트 쓰기 실패 — %s: %s", type(exc).__name__, exc)
+
+
 async def quote_plan_loop(state: CoreState, system: Any, every_s: float = 2.0) -> None:
     """설정·거래소·월물이 어디서 바뀌든(주문가능시간 구간의 거래소 전환은 엔진 안에서 바뀐다)
     계획을 따라잡는 상시 루프 — 차이가 없으면 아무것도 안 한다. HL 호가단위(틱)도 같은 박자로
@@ -446,6 +468,10 @@ def apply_command(  # noqa: PLR0911 - 명령 분기표
             g.fx_futures_code = str(body.get("fx_futures_code", g.fx_futures_code)).strip()
             if "quote_probe" in body:  # 시세 원문 기록 켬/끔(기본 끔)
                 g.quote_probe = bool(body["quote_probe"])
+            if "quote_lag_limit_s" in body:  # 시세 지연 기준(DESIGN-quote-lag §4) — 틀리면 거부
+                from .quote_lag import check_limit
+
+                g.quote_lag_limit_s = check_limit(body["quote_lag_limit_s"])
             qs = body.get("quote_symbols")  # 시세 구독 종목(DESIGN-ls-xing §9) — 모르는 키 무시
             if isinstance(qs, dict):
                 for key in QUOTE_SYMBOL_KEYS:
@@ -1673,6 +1699,8 @@ def make_app(
         # 시세 원문 기록(공통설정, 기본 끔) — 테스트용 가짜 시스템엔 없다
         if hasattr(system, "set_quote_probe"):
             system.set_quote_probe(state.settings.quote_probe)
+        if hasattr(system, "set_quote_lag_limit"):  # 시세 지연 기준(DESIGN-quote-lag)
+            system.set_quote_lag_limit(state.settings.quote_lag_limit_s)
         system.set_carry_rates(state.settings.fx_carry_rate, state.settings.eq_carry_rate)
         if hasattr(system, "set_hl_priority_fee"):  # HL 우선수수료(IOC) 구간 — 테스트 가짜엔 없다
             system.set_hl_priority_fee(state.settings.hl_priority_fee)
@@ -1715,6 +1743,9 @@ def make_app(
             **(autom_stock.live_snapshot() if autom_stock is not None else {})}
         # 오전 NXT 개장 매매 실시간(괴리·창·판정 결과) — 설정은 payload["nxt_open"](CoreState)
         payload["nxt_open_live"] = nxt_open.live_snapshot() if nxt_open is not None else {}
+        # LS 시세 지연(DESIGN-quote-lag §4) — 종목·시세 종류별 방금 지연·바닥·지연 중 여부
+        lag_mon = getattr(system, "quote_lag", None)
+        payload["quote_lag"] = lag_mon.snapshot() if lag_mon is not None else {}
         # 동시호가 주문 실시간(예상주문가·발주 결과·환·HL 행) — 설정은 payload["auction"]
         payload["auction_live"] = auction.live_snapshot() if auction is not None else {}
         # 토탈잔고(DESIGN-balance-watch §3) — 메인 창 '기준 N  잔고 : M'. 시동 전·실패면 None
@@ -1822,6 +1853,8 @@ def make_app(
                                           state.settings.hl_max_qty_per_order)
             system.set_carry_rates(  # 이자율 즉시 반영(이론가 재계산에 반영)
                 state.settings.fx_carry_rate, state.settings.eq_carry_rate)
+            if hasattr(system, "set_quote_lag_limit"):  # 시세 지연 기준 즉시 반영
+                system.set_quote_lag_limit(state.settings.quote_lag_limit_s)
             if hasattr(system, "set_hl_priority_fee"):  # 우선수수료 구간 즉시 반영
                 system.set_hl_priority_fee(state.settings.hl_priority_fee)
             system.set_fx_fut_window(  # 외환선물 우선시간(2구간) 즉시 반영
@@ -2078,6 +2111,8 @@ async def _serve() -> None:
         if system is not None:  # LS 구독 계획(§9) — 저장된 설정(종목 체크·월물)대로 등록
             await sync_quote_plan(state, system)
             tasks.append(asyncio.create_task(quote_plan_loop(state, system)))
+            tasks.append(asyncio.create_task(  # LS 시세 지연 1분 리포트(DESIGN-quote-lag §6)
+                quote_lag_loop(system, _base_dir() / "logs")))
         if system is not None:  # 닫힌 주문 주기 정리(검토 2026-11-03 §5B)
             tasks.append(asyncio.create_task(closed_order_prune_loop(
                 system, (autom_engine, autom_engine_stock))))

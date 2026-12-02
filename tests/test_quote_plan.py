@@ -57,3 +57,15 @@ def test_plan_diff_adds_and_removes_only_changed() -> None:
     # 옛 등록(H1_/NH1/US3)이 남아 있으면 해제 쪽으로 나온다(계획엔 더 없음)
     stale = [*before, ("H1_", "005930"), ("NH1", "N005930   ")]
     assert set(plan_diff(stale, before)[1]) == {("H1_", "005930"), ("NH1", "N005930   ")}
+
+
+def test_every_planned_tr_is_in_gateway_plan_range() -> None:
+    # 계획이 내는 TR은 전부 게이트웨이의 계획 범위(PLAN_TRS)에 있어야 한다 — 빠지면 "등록 안 됨"으로
+    # 보여 매번 다시 등록하고, 월물·종목을 바꿔도 해제되지 않는다(실측 2026-11-27·30: DC0가 빠져
+    # 2초마다 등록 로그 하루 2만5천 줄)
+    from kp_arb.gateways.ls_ws import PLAN_TRS
+
+    full = plan(QuotePlanInput(
+        symbols_on=frozenset({S, H, M}), futures_codes=CODES,
+        futures_months={u: frozenset({"near", "next"}) for u in (S, H, M)}, fx_code="A756C000"))
+    assert {tr for tr, _k in full} <= PLAN_TRS

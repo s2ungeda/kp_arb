@@ -139,3 +139,21 @@ async def test_advise_failure_does_not_block_others() -> None:
     assert all(tr != "UH1" for tr, _k in fake.advised)
     client.stop()
     await asyncio.wait_for(task, 1.0)
+
+
+async def test_apply_plan_twice_with_fx_night_trade_changes_nothing() -> None:
+    # 같은 계획을 다시 적용하면 변경 0건 — 야간 원달러선물 DC0도(실측 2026-11-27·30: 계획 범위에서
+    # 빠져 2초마다 다시 등록). 월물을 바꾸면 옛 월물의 DC0도 해제된다
+    fake = FakeSession()
+
+    async def ensure_login() -> None:
+        return None
+
+    client = XingRealClient(fake, ensure_login=ensure_login,  # type: ignore[arg-type]
+                            reconnect_backoff_s=0.0)
+    old = [("FC9", "A756C000"), ("DC0", "A756C000"), ("YF9", "A756C000")]
+    assert (await client.apply_plan(old))[0] == old
+    assert await client.apply_plan(old) == ([], [])
+    new = [("FC9", "A7571000"), ("DC0", "A7571000"), ("YF9", "A7571000")]
+    assert await client.apply_plan(new) == (new, old)
+    assert client.planned() == new

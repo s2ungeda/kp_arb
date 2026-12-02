@@ -333,6 +333,9 @@ class GlobalSettings:
     # 자동M·NXT 개장 화면에서 종목을 다루면(적·설정·실행) 그 종목은 자동으로 켜진다. 기본 삼성·
     # 하이닉스 켬, 현대차 끔.
     quote_symbols: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_QUOTE_SYMBOLS))
+    # LS 시세 지연 기준 N(초, DESIGN-quote-lag §4, 사용자 2026-12-02) — 현재 시세 지연(지연 − 최근
+    # 30분 최소)이 이 값 이상이면 "지연 중". 0 = 판단 안 함. 0 또는 2초 이상만.
+    quote_lag_limit_s: float = 2.0
     sound_fill: SoundSetting = field(default_factory=SoundSetting)   # 주문 체결 시
     sound_error: SoundSetting = field(default_factory=SoundSetting)  # 에러(발주 거부·실패)
     sound_ws: SoundSetting = field(default_factory=SoundSetting)     # WS 끊김
@@ -540,6 +543,13 @@ def _global_settings_from_dict(s: GlobalSettings, raw: object) -> None:
         s.fx_futures_code = code.strip()
     if isinstance(raw.get("quote_probe"), bool):
         s.quote_probe = raw["quote_probe"]
+    if "quote_lag_limit_s" in raw:
+        from .quote_lag import check_limit
+
+        try:
+            s.quote_lag_limit_s = check_limit(raw["quote_lag_limit_s"])
+        except ValueError:  # 저장본 값이 깨졌으면 판단 안 함(0)
+            s.quote_lag_limit_s = 2.0
     qs = raw.get("quote_symbols")
     if isinstance(qs, dict):  # 모르는 키는 무시, 빠진 키는 기본값 유지
         for key in QUOTE_SYMBOL_KEYS:
