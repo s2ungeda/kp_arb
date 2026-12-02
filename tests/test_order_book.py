@@ -674,26 +674,31 @@ def test_replay_pending_needs_account_when_same_number_open_on_both_accounts(
 
 
 def test_prune_closed_keeps_open_recent_and_protected() -> None:
-    # 검토 2026-11-03 §5B: 닫힌 지(낸 지) keep_s 넘은 주문만 빼고, 열린 주문·최근 주문·엔진 추적
-    # 번호는 남긴다. 키는 (계좌, 번호) — LS 주식 주문은 KR_STOCK 계좌
+    # 검토 2026-11-03 §5B + 2026-12-02 §2B: **닫힌 지** keep_s 넘은 주문만 빼고, 열린 주문·엔진 추적
+    # 번호는 남긴다. 닫힌 시각 = 정리가 닫힌 것을 처음 본 때. 키는 (거래소, 계좌, 번호) — 결정 92
     ob = OrderBook()
-    old_done = ob.track("D1", intent())
-    old_done.placed_ts = 100.0
+    done = ob.track("D1", intent())
+    done.placed_ts = 100.0                         # 오래전에 냈고
     ob.on_fill(fill("D1", 10, 70_000.0))           # 전량 체결 → 닫힘
     old_open = ob.track("O1", intent())
     old_open.placed_ts = 100.0                     # 오래됐지만 열려 있음
     kept = ob.track("K1", intent())
     kept.placed_ts = 100.0
     ob.on_cancel("K1")                             # 닫혔지만 엔진이 아직 추적
-    fresh = ob.track("F1", intent())
-    fresh.placed_ts = 1000.0
-    ob.on_cancel("F1")                             # 닫혔지만 방금
-    removed = ob.prune_closed(now=1100.0, keep_s=900.0, protect={"K1"})
-    assert removed == [(Venue.LS, Account.KR_STOCK, "D1")]  # 키 (거래소, 계좌, 번호) — 결정 92
+    # 낸 지는 오래됐어도 닫힌 것을 방금 처음 봤다 → 아직 안 뺀다(늦은 체결 통보를 받을 시간)
+    assert ob.prune_closed(now=1100.0, keep_s=900.0, protect={"K1"}) == []
+    assert ob.order("D1") is not None
+    late = ob.track("L1", intent())
+    late.placed_ts = 100.0
+    ob.on_cancel("L1")                             # 한참 걸려 있다 1500에야 닫힘
+    assert ob.prune_closed(now=1500.0, keep_s=900.0, protect={"K1"}) == []
+    removed = ob.prune_closed(now=2000.0, keep_s=900.0, protect={"K1"})
+    assert removed == [(Venue.LS, Account.KR_STOCK, "D1")]   # 닫힌 것을 본 지 900초
     assert ob.order("O1") is not None and ob.order("K1") is not None
-    assert ob.order("F1") is not None and ob.order("D1") is None
-    later = ob.prune_closed(now=2000.0, keep_s=900.0)
-    assert [k[2] for k in later] == ["K1", "F1"]
+    assert ob.order("L1") is not None                        # 닫힌 지 500초 — 아직
+    later = ob.prune_closed(now=2400.0, keep_s=900.0)
+    assert [k[2] for k in later] == ["K1", "L1"]             # 보호가 풀린 K1(1100에 봄)·L1(1500)
+    assert ob.order("O1") is not None
 
 
 def test_same_number_on_ls_and_hl_are_separate_orders() -> None:

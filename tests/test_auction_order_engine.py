@@ -248,6 +248,10 @@ async def test_process3_fills_to_four_hl_orders_then_amend_and_cancel() -> None:
         sys_.on_fill[0](Fill(fill_id=f"x{n}", order_id="O1", qty=q, price=1_767_000.0, ts=0,
                              account=Account.KR_DERIV, venue=Venue.LS))
     assert eng._day(U).fills == {"O1": ("buy", 3.0)}
+    # 같은 체결번호가 다시 와도(서버 재전송) 한 번만 더한다 — HL 헤지가 더 안 나가게(검토 §2A)
+    sys_.on_fill[0](Fill(fill_id="x2", order_id="O1", qty=1.0, price=1_767_000.0, ts=0,
+                         account=Account.KR_DERIV, venue=Venue.LS))
+    assert eng._day(U).fills == {"O1": ("buy", 3.0)}
     # 같은 번호의 HL 체결(거래소 HL, 계좌 없음)은 우리 행의 체결이 아니다(결정 92)
     sys_.on_fill[0](Fill(fill_id="hx", order_id="O1", qty=5.0, price=1330.0, ts=0,
                          venue=Venue.HYPERLIQUID))

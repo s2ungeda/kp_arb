@@ -127,6 +127,9 @@ class DayState:
     fx_sent: list[dict[str, Any]] = field(default_factory=list)
     fx_note: str = ""
     fills: dict[str, tuple[str, float]] = field(default_factory=dict)  # 주문번호 → (방향, 계약)
+    # 이미 더한 체결번호 — 같은 체결 통보가 두 번 와도 한 번만(검토 2026-12-02 §2A). 새 바퀴에도
+    # 남긴다(전 바퀴 체결의 재전송을 새 체결로 세지 않게)
+    fill_ids: set[tuple[str, str]] = field(default_factory=set)  # (주문번호, 체결번호)
     hl_done: bool = False
     hl: dict[str, HlRow] = field(default_factory=dict)
     hl_base: float | None = None
@@ -497,6 +500,13 @@ class AuctionOrderEngine:
             for s, r in [*((s, r) for (s, _i), r in d.rows.items()),
                          *((r.side, r) for r in d.past_rows)]:
                 if r.order_id == oid:
+                    fid = str(getattr(fill, "fill_id", "") or "")
+                    if fid and (oid, fid) in d.fill_ids:
+                        self._log.warning("[동시호가] %s 중복 체결 통보 무시 #%s 체결번호 %s",
+                                          u.value, oid, fid)
+                        return
+                    if fid:
+                        d.fill_ids.add((oid, fid))
                     prev = d.fills.get(oid, (s, 0.0))
                     d.fills[oid] = (s, prev[1] + float(getattr(fill, "qty", 0.0)))
                     self._log.info("[동시호가] %s 체결 #%s %s %s", u.value, oid, s,

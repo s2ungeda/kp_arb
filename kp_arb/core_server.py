@@ -154,7 +154,7 @@ async def sync_quote_plan(state: CoreState, system: Any) -> None:
 
 async def closed_order_prune_loop(system: Any, engines: Sequence[Any],
                                   every_s: float = 60.0) -> None:
-    """닫힌 주문 주기 정리(검토 2026-11-03 §5B): 장부에서 낸 지 CLOSED_ORDER_KEEP_S 넘은 닫힌
+    """닫힌 주문 주기 정리(검토 2026-11-03 §5B): 장부에서 닫힌 지 CLOSED_ORDER_KEEP_S 넘은 닫힌
     주문을 빼고 LS 게이트웨이의 주문 문맥도 같이 버린다. 자동M 엔진이 추적 중인 번호는 남긴다."""
     lg = logging.getLogger("kp_arb.order")
     gw = getattr(system, "_gw", None)
@@ -175,6 +175,31 @@ async def closed_order_prune_loop(system: Any, engines: Sequence[Any],
                          len(system.order_book._orders))
         except Exception:  # noqa: BLE001 - 정리 실패가 코어를 흔들지 않게
             lg.exception("닫힌 주문 정리 실패")
+
+
+async def loop_lag_loop(every_s: float = 0.1, report_s: float = 600.0) -> None:
+    """이벤트 루프 지연 계측(검토 2026-12-02 §4-3) — 0.1초 타이머가 실제로 얼마나 늦게 깼는지를
+    재서 10분마다 최대·평균·20ms 넘은 횟수 한 줄을 코어 로그에 남긴다. 루프를 붙드는 일(상태
+    저장·화면용 본문 만들기)이 있으면 그만큼 늦는다.
+
+    시계는 ``time.perf_counter``(검토 2026-12-02 §5): ``loop.time()``은 운영 파이썬(32비트 3.12)에서
+    해상도 15.6ms라 12~18ms를 못 가린다. 읽는 법: 윈도우 타이머 박자 때문에 한가할 때도 5~10ms
+    늦게 깬다(바닥) → "최대 − 10ms 안팎"이 루프가 붙들린 시간."""
+    from .loop_lag import LoopLagMeter
+
+    log = logging.getLogger("kp_arb.core")
+    meter = LoopLagMeter()
+    last_report = time.perf_counter()
+    while True:
+        t0 = time.perf_counter()
+        await asyncio.sleep(every_s)
+        now = time.perf_counter()
+        meter.note(now - t0 - every_s)
+        if now - last_report >= report_s:
+            last_report = now
+            text = meter.take()
+            if text:
+                log.info("%s", text)
 
 
 async def quote_lag_loop(system: Any, log_dir: Path, every_s: float = 1.0) -> None:
@@ -2113,6 +2138,7 @@ async def _serve() -> None:
             tasks.append(asyncio.create_task(quote_plan_loop(state, system)))
             tasks.append(asyncio.create_task(  # LS 시세 지연 1분 리포트(DESIGN-quote-lag §6)
                 quote_lag_loop(system, _base_dir() / "logs")))
+        tasks.append(asyncio.create_task(loop_lag_loop()))  # 루프 지연 계측(검토 12-02 §4-3)
         if system is not None:  # 닫힌 주문 주기 정리(검토 2026-11-03 §5B)
             tasks.append(asyncio.create_task(closed_order_prune_loop(
                 system, (autom_engine, autom_engine_stock))))

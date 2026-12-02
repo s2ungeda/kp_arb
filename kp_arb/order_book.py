@@ -78,6 +78,9 @@ class TrackedOrder:
     # 수량 개념이 없다, 사용자 2026-10-13 "거래소가 다른데 LS처럼 처리하면 안 되지"). 이 경우 뒤에
     # 오는 체결(취소 직전 체결의 통보가 늦음)은 정상 경합 — 그만큼 취소 수량을 줄여 셈을 맞춘다
     cancel_assumed: bool = False
+    # 주기 정리가 이 주문이 닫힌 것을 처음 본 시각(monotonic, 0 = 아직 못 봄) — 닫힌 뒤 keep_s를
+    # 재는 기준(검토 2026-12-02 §2B). 정리는 60초 주기라 실제 닫힌 때보다 최대 60초 늦다
+    closed_seen_ts: float = 0.0
 
     @property
     def is_open(self) -> bool:
@@ -291,12 +294,19 @@ class OrderBook:
 
     def prune_closed(self, now: float, keep_s: float = CLOSED_ORDER_KEEP_S,
                      protect: Collection[str] = ()) -> list[OrderKey]:
-        """닫힌 주문 중 낸 지 keep_s 넘은 것을 장부에서 뺀다(검토 2026-11-03 §5B). protect(엔진이
-        아직 추적하는 번호)는 남긴다 — 엔진은 "장부에서 사라짐"을 취소로 해석하므로. 반환 = 뺀
-        (거래소, 계좌, 번호)."""
+        """닫힌 주문 중 **닫힌 지** keep_s 넘은 것을 장부에서 뺀다(검토 2026-11-03 §5B, 기준은
+        2026-12-02 §2B — 전엔 "낸 지"라 오래 걸려 있다 닫힌 주문이 닫히자마자 빠져 늦은 체결
+        통보를 못 받았다). 닫힌 시각 = 이 정리가 닫힌 것을 처음 본 때. protect(엔진이 아직 추적하는
+        번호)는 남긴다 — 엔진은 "장부에서 사라짐"을 취소로 해석하므로. 반환 = 뺀 (거래소, 계좌,
+        번호)."""
         removed: list[OrderKey] = []
         for key, order in list(self._orders.items()):
-            if order.is_open or key[2] in protect or now - order.placed_ts < keep_s:
+            if order.is_open:
+                order.closed_seen_ts = 0.0
+                continue
+            if not order.closed_seen_ts:
+                order.closed_seen_ts = now
+            if key[2] in protect or now - order.closed_seen_ts < keep_s:
                 continue
             del self._orders[key]
             removed.append(key)
