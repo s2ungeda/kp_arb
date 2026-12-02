@@ -55,8 +55,13 @@ def sign_color(v: Any) -> str:
 
 
 def apply_base(root: Any) -> None:
-    """창 기본 스타일 적용(기본 폰트 + Treeview) — 각 창 생성 직후 한 번 호출."""
+    """창 기본 스타일 적용(기본 폰트 + Treeview) — 각 창 생성 직후 한 번 호출. 값이 안 바뀐
+    라벨·버튼은 다시 그리지 않게 한다(DESIGN-ui §9 — 창 끌기 끊김)."""
     from tkinter import ttk
+
+    from .ui_quiet import install
+
+    install()
 
     root.option_add("*Font", FONT_BASE)
     ttk.Style().configure("Treeview", font=FONT_GRID, rowheight=ROWHEIGHT)
