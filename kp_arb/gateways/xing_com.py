@@ -34,6 +34,9 @@ log = logging.getLogger("kp_arb.xing")
 LOGIN_OK = "0000"
 QUERY_TIMEOUT_S = 10.0   # 조회(REST와 같은 값)
 ORDER_TIMEOUT_S = 30.0   # 주문(REST ORDER_REQUEST_TIMEOUT_S와 같은 값)
+# 주문 차선이 돌려 쓰는 XAQuery 개수(DESIGN-ls-xing §2, 사용자 2026-12-04). 거부 뒤에 따라오는 빈
+# 이벤트가 다음 주문의 응답으로 읽히지 않게 요청마다 다음 객체를 쓴다. 초당 30건이어도 한 바퀴 1초
+ORDER_RING_SIZE = 32
 STUCK_GRACE_S = 5.0      # COM 스레드가 멈춰 _expire가 안 돌 때 asyncio 쪽 2차 시간 초과 여유
 THREAD_STALL_S = 5.0     # COM 스레드 심장박동이 이만큼 끊기면 '정지'로 본다(실시간 상태 끊김 표시)
 # COM 스레드 한 바퀴(펌프+명령) 진단(사용자 2026-10-23 "스레드가 왜 멈춘 거지") — 운영 10-23
@@ -162,6 +165,7 @@ class _Pending:
     # 되지 않게 한다
     seq: int = 0
     query: Any = None
+    slot: int = -1  # 주문 차선: 돌려 쓰는 객체 중 몇 번째 자리(-1 = 조회 차선)
     rsp_cd: str = ""
     rsp_msg: str = ""
 
@@ -183,6 +187,56 @@ def slow_iteration_text(total_s: float, pump_s: float, counts: dict[str, int],
     return (f"xing COM 스레드 한 바퀴 {total_s:.2f}s — 펌프 {pump_s:.2f}s 이벤트 {n}건"
             f"({kinds or '없음'}) 명령 {drain_s:.2f}s {drain_n}개, 남은 명령 {pending}개, "
             f"인계 대기 {backlog}건")
+
+
+class IterProbe:
+    """한 바퀴의 펌프 시간을 어디서 썼는지 나눠 잰다(사용자 2026-12-04 "COM 스레드 멈춤 원인을
+    찾으려면?" — DESIGN-ls-xing §9). 우리 이벤트 처리 함수 안에서 쓴 시간(합계·가장 긴 1건)과
+    이벤트 사이 빈 구간(가장 긴 것, 어느 이벤트 앞인지)을 모은다. 처리 함수는 짧은데 빈 구간이
+    길면 우리 코드 밖(xing DLL·윈도 메시지 처리·스레드가 못 돈 것)이다. COM 스레드에서만 쓴다."""
+
+    def __init__(self, clock: Callable[[], float] = time.perf_counter) -> None:
+        self._clock = clock
+        self._depth = 0
+        self.start()
+
+    def start(self) -> None:
+        self._last = self._clock()      # 바퀴 시작 또는 마지막 처리 함수가 끝난 시각
+        self.handler_s = 0.0
+        self.max_kind, self.max_s = "", 0.0
+        self.gap_s, self.gap_before = 0.0, ""
+
+    def _gap(self, now: float, before: str) -> None:
+        if now - self._last > self.gap_s:
+            self.gap_s, self.gap_before = now - self._last, before
+
+    def enter(self, kind: str) -> float:
+        now = self._clock()
+        if self._depth == 0:            # 처리 중에 겹쳐 들어온 이벤트는 바깥 것에 포함
+            self._gap(now, kind)
+        self._depth += 1
+        return now
+
+    def leave(self, kind: str, entered: float) -> None:
+        self._depth -= 1
+        if self._depth > 0:
+            return
+        now = self._clock()
+        took = now - entered
+        self.handler_s += took
+        if took > self.max_s:
+            self.max_kind, self.max_s = kind, took
+        self._last = now
+
+    def end(self) -> None:
+        """펌프가 끝났다 — 마지막 이벤트 뒤 빈 구간까지 넣는다."""
+        self._gap(self._clock(), "펌프 끝")
+
+    def text(self, cpu_s: float | None = None) -> str:
+        cpu = "" if cpu_s is None else f" 스레드 CPU {cpu_s:.2f}s"
+        longest = f"(최장 {self.max_kind} {self.max_s:.2f}s)" if self.max_kind else ""
+        return (f" | 처리 함수 {self.handler_s:.2f}s{longest} "
+                f"빈 구간 최장 {self.gap_s:.2f}s({self.gap_before} 앞){cpu}")
 
 
 def iteration_needs_log(total_s: float, n_events: int, backlog: int, *,
@@ -210,6 +264,7 @@ class XingSession:
         self, factory: ComFactory, res_dir: Path | str, *,
         loop: asyncio.AbstractEventLoop | None = None,
         clock: Callable[[], float] = time.monotonic,
+        order_ring: int = ORDER_RING_SIZE,
     ) -> None:
         self._factory = factory
         self._res_dir = Path(res_dir)
@@ -226,13 +281,20 @@ class XingSession:
         # 늦은 응답이 올 수 있는 차선(시간 초과·호출자 포기로 응답을 못 받고 정리한 요청의 객체) —
         # 다음 요청은 새 객체로(검토 2026-11-03 §5A: 평소엔 재사용, 늦은 응답 위험이 있을 때만 새로)
         self._stale: set[str] = set()
-        self._pending: dict[str, _Pending] = {}     # lane → 진행 중 요청
+        # 주문 차선이 돌려 쓰는 XAQuery(없는 자리는 쓸 때 만든다) / 다음에 쓸 자리
+        self._order_ring: list[Any] = [None] * max(1, order_ring)
+        self._order_next = 0
+        # 진행 중 요청. 조회 차선은 한 번에 하나(키 = 차선 이름), 주문 차선은 여러 건이 같이 나가
+        # 있을 수 있어 요청마다 따로(키 = "order#순번") — _pkey
+        self._pending: dict[str, _Pending] = {}
         self._seq = itertools.count(1)              # 요청 순번(★7 (b))
         self.requests = 0                           # 누적 요청 수(메모리 계측용, 2026-11-03)
         self._reals: dict[str, Any] = {}            # tr → XAReal
         self.last_beat = 0.0  # COM 스레드 루프가 마지막으로 돈 시각(_clock) — 정지 감시용
         self._iter_counts: dict[str, int] = {}      # 이번 바퀴 펌프에서 처리한 이벤트 수(종류별)
         self._last_slow_log = float("-inf")         # 느린 바퀴 경고를 마지막으로 남긴 시각
+        self._probe = IterProbe()                   # 바퀴 안 시간 나눠 재기(§9, 2026-12-04)
+        self._iter_cpu_s: float | None = None       # 이번 바퀴 펌프 동안 이 스레드가 쓴 CPU
         # 시세 인계 카운터(§9 진단) — _real_sent는 COM 스레드만, _real_done은 asyncio 루프만 올린다
         # (각자 한 쪽만 쓰니 잠금 없이 안전). 차 = 루프가 아직 못 본 시세 건수.
         self._real_sent = 0
@@ -273,8 +335,12 @@ class XingSession:
                 self._waker.wait(50)
                 t0 = self.last_beat = self._clock()  # 심장박동 — 멈추면 xing_ws 감시가 '끊김'으로
                 self._iter_counts.clear()
+                self._probe.start()
+                cpu0 = time.thread_time()
                 try:
                     self._factory.pump()
+                    self._probe.end()
+                    self._iter_cpu_s = time.thread_time() - cpu0
                     self._expire()
                 except Exception:  # noqa: BLE001 - 펌프 한 번의 오류로 COM 스레드가 조용히 죽지 않게
                     log.exception("xing COM 펌프 오류 — 계속")
@@ -304,7 +370,8 @@ class XingSession:
             return
         self._last_slow_log = t2
         log.warning(slow_iteration_text(total, t1 - t0, dict(self._iter_counts), t2 - t1,
-                                        drain_n, self._cmds.qsize(), backlog))
+                                        drain_n, self._cmds.qsize(), backlog)
+                    + self._probe.text(self._iter_cpu_s))
 
     def _drain(self) -> None:
         """이번 바퀴에 **지금 들어 있는 명령만** 처리한다(qsize 스냅샷).
@@ -447,7 +514,15 @@ class XingSession:
             if self._clock() >= deadline:
                 self._resolve(fut, exc=XingTimeout(f"{tr} 앞 요청에 막혀 마감 지남 — 전송 안 함"))
                 return
-            if lane in self._pending:
+            slot = -1
+            if lane == LANE_ORDER:
+                # 주문은 앞 주문의 응답을 기다리지 않고 바로 보낸다(사용자 2026-12-04). 요청마다
+                # 쉬는 객체를 하나씩 쓴다 — 전부 응답 대기 중일 때만 줄 선다
+                slot = self._free_order_slot()
+                if slot < 0:
+                    self._cmds.put(_do)
+                    return
+            elif lane in self._pending:
                 # 앞 요청 진행 중 — 뒤로 다시 줄 세운다(펌프 한 바퀴 뒤)
                 self._cmds.put(_do)
                 return
@@ -460,12 +535,22 @@ class XingSession:
             # 10-14의 "요청마다 새 객체"는 하루 5만 8천 개를 만들어 메모리 사고 용의자). 앞 요청이
             # 응답 없이 정리돼 늦은 응답이 올 수 있는 객체(_stale)는 버리고 새로 만든다 — 그 객체의
             # 늦은 이벤트는 옛 순번 sink로 가 ★7 (b)대로 무시된다
-            q = None if lane in self._stale else self._queries.get(lane)
-            if q is None:
-                q = self._factory.create_query()
-                self._stale.discard(lane)
+            if lane == LANE_ORDER:
+                # 주문은 요청마다 다음 객체(운영 2026-12-04: 취소 거부 뒤에 따라온 빈 data 이벤트가
+                # 같은 객체로 이미 나간 신규 주문의 응답으로 읽혀, 진짜 응답의 주문번호를 버렸다).
+                # 앞 요청의 뒤따라오는 이벤트는 그 요청의 객체(옛 순번 sink)로 가서 무시된다
+                self._order_next = (slot + 1) % len(self._order_ring)
+                q = self._order_ring[slot]
+                if q is None:
+                    q = self._factory.create_query()
+                    self._order_ring[slot] = q
+            else:
+                q = None if lane in self._stale else self._queries.get(lane)
+                if q is None:
+                    q = self._factory.create_query()
+                    self._stale.discard(lane)
+                self._queries[lane] = q
             q.sink = lambda kind, *a, ln=lane, sq=seq: self._on_query_event(ln, sq, kind, *a)
-            self._queries[lane] = q
             q.ResFileName = str(self._res_dir / f"{tr}.res")
             for name, rows in blocks.items():
                 rows_list = rows if isinstance(rows, list) else [rows]
@@ -475,11 +560,16 @@ class XingSession:
                 for i, row in enumerate(rows_list):
                     for fname, value in row.items():
                         q.SetFieldData(name, fname, i, "" if value is None else str(value))
-            self._pending[lane] = _Pending(tr, spec, fut, deadline, seq=seq, query=q)
+            key = self._pkey(lane, seq)
+            self._pending[key] = _Pending(tr, spec, fut, deadline, seq=seq, query=q, slot=slot)
             rc = int(q.Request(next_))
             if rc < 0:
-                del self._pending[lane]
+                self._pending.pop(key, None)
                 self._resolve(fut, exc=XingError(f"{tr} 요청 실패 {rc}: {q.GetErrorMessage(rc)}"))
+            elif lane == LANE_ORDER:
+                # Request가 돌려준 값(xing이 매긴 요청 번호) — 응답 이벤트엔 실려 오지 않아 짝짓기엔
+                # 못 쓰고, 주문 응답이 뒤바뀐 사고(운영 2026-12-04 10:59:06) 조사용으로 남긴다
+                log.info("xing 주문 전송 %s 순번 %s → 요청번호(rc) %s", tr, seq, rc)
 
         self._call(_do)
         # 시간 초과는 COM 스레드의 _expire가 처리하지만, 그 스레드 자체가 멈추면(2026-09-29 운영
@@ -495,18 +585,42 @@ class XingSession:
 
     def _abandon(self, lane: str, seq: int) -> None:
         """호출자가 포기한 요청을 차선에서 뺀다(COM 스레드). 다른 요청이면 건드리지 않는다."""
-        p = self._pending.get(lane)
+        key = self._pkey(lane, seq)
+        p = self._pending.get(key)
         if p is not None and p.seq == seq:
-            del self._pending[lane]
-            self._mark_stale(lane)
+            del self._pending[key]
+            self._mark_stale(lane, p)
+
+    @staticmethod
+    def _pkey(lane: str, seq: int) -> str:
+        """진행 중 요청 표의 키 — 주문은 요청마다, 조회는 차선에 하나."""
+        return f"{lane}#{seq}" if lane == LANE_ORDER else lane
+
+    def _free_order_slot(self) -> int:
+        """주문에 쓸 객체 자리 — 다음 차례부터 돌며 응답 대기 중이 아닌 첫 자리(없으면 -1)."""
+        busy = {p.slot for p in self._pending.values() if p.slot >= 0}
+        n = len(self._order_ring)
+        for i in range(n):
+            slot = (self._order_next + i) % n
+            if slot not in busy:
+                return slot
+        return -1
 
     def _on_query_event(self, lane: str, seq: int, kind: str, *args: Any) -> None:
+        entered = self._probe.enter(f"{lane}응답")
+        try:
+            self._handle_query_event(lane, seq, kind, *args)
+        finally:
+            self._probe.leave(f"{lane}응답", entered)
+
+    def _handle_query_event(self, lane: str, seq: int, kind: str, *args: Any) -> None:
         """XAQuery 이벤트(COM 스레드): ('message', sys_err, code, msg) / ('data', tr).
         seq = 이벤트를 보낸 XAQuery의 요청 순번 — 지금 진행 중인 요청과 다르면(시간 초과로 정리한 앞
         요청의 늦은 응답) 버린다(★7 (b)). 'data'는 TR 이름까지 대조."""
         key = f"{lane}응답"
         self._iter_counts[key] = self._iter_counts.get(key, 0) + 1
-        p = self._pending.get(lane)
+        pkey = self._pkey(lane, seq)
+        p = self._pending.get(pkey)
         if p is None or p.seq != seq:
             log.warning("xing 늦은 응답 무시 — 차선 %s %s 순번 %s(진행 중 %s) %s", lane, kind, seq,
                         p.seq if p is not None else "없음",
@@ -520,14 +634,14 @@ class XingSession:
             p.rsp_cd, p.rsp_msg = code, msg
             if sys_err or not is_ok_code(code):
                 # 거부 — 데이터는 안 온다. 본문에 코드·문구만 실어 호출자가 거부로 다룬다
-                del self._pending[lane]
+                del self._pending[pkey]
                 self._resolve(p.future, QueryResult(p.tr, code, msg))
             return
         if kind == "data":
             q = p.query if p.query is not None else self._queries[lane]
             result = QueryResult(p.tr, p.rsp_cd or "00000", p.rsp_msg,
                                  self._read_blocks(q, p.spec), bool(getattr(q, "IsNext", False)))
-            del self._pending[lane]
+            del self._pending[pkey]
             self._resolve(p.future, result)
 
     @staticmethod
@@ -548,18 +662,21 @@ class XingSession:
         운영 실측 2026-09-29: 스레드가 멈춰도 세션은 '연결'로 보여 감지 못 했다."""
         return self.last_beat > 0 and (self._clock() - self.last_beat) > max_gap_s
 
-    def _mark_stale(self, lane: str) -> None:
+    def _mark_stale(self, lane: str, p: _Pending) -> None:
         """응답 없이 정리한 요청의 XAQuery는 늦은 응답이 올 수 있다 — 재사용하지 않고 다음 요청은
-        새 객체."""
+        새 객체. 주문 차선은 그 요청이 쓴 자리만 비운다(다음에 그 자리를 쓸 때 새로 만든다)."""
+        if p.slot >= 0:
+            self._order_ring[p.slot] = None
+            return
         self._stale.add(lane)
         self._queries.pop(lane, None)
 
     def _expire(self) -> None:
         now = self._clock()
-        for lane, p in list(self._pending.items()):
+        for key, p in list(self._pending.items()):
             if now >= p.deadline:
-                del self._pending[lane]
-                self._mark_stale(lane)
+                del self._pending[key]
+                self._mark_stale(LANE_ORDER if p.slot >= 0 else key, p)
                 self._resolve(p.future, exc=XingTimeout(f"{p.tr} 응답 없음(시간 초과)"))
 
     async def limits(self, tr: str) -> tuple[int, int, int, int]:
@@ -659,6 +776,13 @@ class XingSession:
         await fut
 
     def _on_real_event(self, tr: str, kind: str, *args: Any) -> None:
+        entered = self._probe.enter(tr)
+        try:
+            self._handle_real_event(tr, kind, *args)
+        finally:
+            self._probe.leave(tr, entered)
+
+    def _handle_real_event(self, tr: str, kind: str, *args: Any) -> None:
         """XAReal 이벤트(COM 스레드): ('real', tr) → OutBlock 필드 dict를 asyncio로.
 
         REAL_FIELD_LIMIT에 있는 TR은 그 칸만 읽는다(GetFieldData가 COM 호출 하나씩이라 JH0 68칸을

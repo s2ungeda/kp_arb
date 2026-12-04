@@ -21,15 +21,23 @@ def res_dir(tmp_path: Path) -> Path:
     return tmp_path
 
 
-async def test_two_requests_on_same_lane_do_not_spin_the_com_thread(res_dir: Path) -> None:
+@pytest.mark.parametrize("lane", ["query", LANE_ORDER])
+async def test_two_requests_on_same_lane_do_not_spin_the_com_thread(
+    res_dir: Path, lane: str,
+) -> None:
+    # 줄 서는 길: 조회 차선은 한 번에 하나. 주문 차선은 2026-12-04부터 바로 보내지만 돌려 쓰는
+    # 객체가 전부 응답 대기 중이면 똑같이 줄 선다 — 객체 1개로 그 상황을 만든다(09-29 사고의 길)
     fac = FakeFactory()  # responses 비움 → 어떤 TR도 응답 없음(시간 초과 경로)
-    s = XingSession(fac, res_dir)
+    s = XingSession(fac, res_dir, order_ring=1)
     await s.start()
     try:
-        body = {"CFOAT00100InBlock1": {"AcntNo": "1", "FnoIsuNo": "A116A000"}}
-        # 두 주문 요청을 같은 순간 — 옛 코드는 여기서 COM 스레드가 무한 회전(테스트가 걸림)
-        q1 = asyncio.create_task(s.query("CFOAT00100", body, lane=LANE_ORDER, timeout_s=0.3))
-        q2 = asyncio.create_task(s.query("CFOAT00100", body, lane=LANE_ORDER, timeout_s=0.3))
+        if lane == LANE_ORDER:
+            tr, body = "CFOAT00100", {"CFOAT00100InBlock1": {"AcntNo": "1", "FnoIsuNo": "A116A000"}}
+        else:
+            tr, body = "t1102", {"t1102InBlock": {"shcode": "005930"}}
+        # 두 요청을 같은 순간 — 옛 코드는 여기서 COM 스레드가 무한 회전(테스트가 걸림)
+        q1 = asyncio.create_task(s.query(tr, body, lane=lane, timeout_s=0.3))
+        q2 = asyncio.create_task(s.query(tr, body, lane=lane, timeout_s=0.3))
         results = await asyncio.wait_for(asyncio.gather(q1, q2, return_exceptions=True), 5.0)
         assert all(isinstance(r, XingTimeout) for r in results)  # 둘 다 시간 초과(걸리지 않음)
         # 뒤 요청은 앞이 끝났을 때 이미 자기 마감이 지나 **보내지 않는다**(검토 10-13 ★7 (a) —
@@ -40,6 +48,40 @@ async def test_two_requests_on_same_lane_do_not_spin_the_com_thread(res_dir: Pat
         beat = s.last_beat
         await asyncio.sleep(0.15)
         assert s.last_beat > beat and not s.thread_stalled()
+    finally:
+        s.close()
+
+
+async def test_orders_go_out_together_and_each_gets_its_own_response(res_dir: Path) -> None:
+    # 사용자 2026-12-04: 주문은 앞 주문의 응답을 기다리지 않고 바로 보낸다. 응답은 객체별로 온다 —
+    # 늦게 낸 주문의 응답이 먼저 와도 서로 바뀌지 않는다
+    fac = FakeFactory()  # 응답은 아래에서 손으로 넣는다
+    s = XingSession(fac, res_dir)
+    await s.start()
+    try:
+        body = {"CFOAT00100InBlock1": {"AcntNo": "1", "FnoIsuNo": "A116A000"}}
+        a = asyncio.create_task(s.query("CFOAT00100", body, lane=LANE_ORDER, timeout_s=5.0))
+        b = asyncio.create_task(s.query("CFOAT00100", body, lane=LANE_ORDER, timeout_s=5.0))
+        c = asyncio.create_task(s.query("CFOAT00100", body, lane=LANE_ORDER, timeout_s=5.0))
+        await asyncio.sleep(0.1)
+        assert len(fac.requests) == 3 and len(fac.queries) == 3  # 셋 다 이미 나갔다, 객체도 셋
+        assert not (a.done() or b.done() or c.done())
+
+        def _answer(i: int, code: str, order_no: str) -> None:
+            q = fac.queries[i]
+            q.out = {"CFOAT00100OutBlock2": {"OrdNo": order_no}}
+            q.sink("message", False, code, "")
+            if order_no:
+                q.sink("data", "CFOAT00100")
+
+        s._call(lambda: _answer(2, "00040", "333"))          # 마지막 주문의 응답이 먼저
+        r_c = await asyncio.wait_for(c, 2.0)
+        assert r_c.blocks["CFOAT00100OutBlock2"]["OrdNo"] == "333" and not a.done()
+        s._call(lambda: _answer(1, "03416", ""))             # 가운데는 거부
+        assert (await asyncio.wait_for(b, 2.0)).rsp_cd == "03416" and not a.done()
+        s._call(lambda: _answer(0, "00040", "111"))
+        assert (await asyncio.wait_for(a, 2.0)).blocks["CFOAT00100OutBlock2"]["OrdNo"] == "111"
+        assert s._pending == {}
     finally:
         s.close()
 

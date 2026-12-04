@@ -14,6 +14,7 @@ from kp_arb.gateways.xing_com import (
     LANE_ORDER,
     LANE_QUERY,
     REAL_FIELD_LIMIT,
+    IterProbe,
     QueryResult,
     XingError,
     XingSession,
@@ -502,6 +503,36 @@ def test_slow_iteration_text_lists_top_kinds() -> None:
     assert slow_iteration_text(1.5, 1.5, {}, 0.0, 0, 0).endswith("인계 대기 0건")
 
 
+def test_iter_probe_splits_handler_time_and_longest_gap() -> None:
+    # 사용자 2026-12-04 "COM 스레드 멈춤 원인을 찾으려면?": 펌프 시간을 처리 함수 안/밖으로 가른다
+    now = [0.0]
+    p = IterProbe(clock=lambda: now[0])
+    p.start()
+    now[0] = 0.01
+    t = p.enter("JH0")                 # 빈 구간 0.01
+    now[0] = 0.03
+    p.leave("JH0", t)                  # 처리 0.02
+    now[0] = 1.23
+    t = p.enter("order응답")           # 빈 구간 1.20 — 가장 긴 것
+    now[0] = 1.24
+    t2 = p.enter("UH1")                # 처리 중에 겹쳐 들어온 이벤트는 바깥 것에 포함
+    now[0] = 1.27
+    p.leave("UH1", t2)
+    now[0] = 1.28
+    p.leave("order응답", t)            # 처리 0.05 — 가장 긴 1건
+    now[0] = 1.30
+    p.end()
+    assert p.handler_s == pytest.approx(0.07)
+    assert (p.max_kind, p.max_s) == ("order응답", pytest.approx(0.05))
+    assert (p.gap_before, p.gap_s) == ("order응답", pytest.approx(1.20))
+    assert p.text(0.03) == (" | 처리 함수 0.07s(최장 order응답 0.05s) "
+                            "빈 구간 최장 1.20s(order응답 앞) 스레드 CPU 0.03s")
+    p.start()                          # 다음 바퀴 — 이벤트 없이 펌프만 오래
+    now[0] = 2.50
+    p.end()
+    assert p.text() == " | 처리 함수 0.00s 빈 구간 최장 1.20s(펌프 끝 앞)"
+
+
 def test_iteration_needs_log_on_time_or_events_or_backlog() -> None:
     # 시세 큐 카운트 진단(사용자 2026-10-27): 시간·바퀴당 이벤트·인계 대기 중 하나라도 문턱 이상
     assert not iteration_needs_log(0.3, 50, 10)
@@ -549,7 +580,77 @@ def test_note_iteration_warns_only_when_slow_and_rate_limited(
         assert len(caplog.records) == 1 and "한 바퀴 1.60s" in caplog.records[0].message
         msg = caplog.records[0].message
         assert "JH0 3" in msg and "명령 0.20s 2개" in msg
+        assert "처리 함수 0.00s" in msg and "빈 구간 최장" in msg   # 나눠 잰 값이 같은 줄에
         s._note_iteration(2.0, 3.5, 4.0, 0)        # 느리지만 5초 안 — 경고 생략
         assert len(caplog.records) == 1
         s._note_iteration(7.0, 8.5, 9.0, 0)        # 5초 지남 — 다시 경고
         assert len(caplog.records) == 2
+
+
+async def test_order_lane_rotates_objects_so_trailing_event_after_reject_is_ignored(
+    res_dir: Path,
+) -> None:
+    # 운영 2026-12-04 10:59:06: 취소가 거부된 뒤 LS가 한 번 더 보내는 빈 data 이벤트가, 같은 객체로
+    # 이미 나간 신규 주문의 응답으로 읽혀 "접수 · 주문번호 빈 값"이 됐고 진짜 응답(#12065)은 늦은
+    # 응답으로 버려졌다. 주문 차선은 요청마다 다음 객체를 쓰므로 뒤따라온 이벤트는 앞 객체로 간다
+    s, fac = await _session(res_dir)
+    body = {"CFOAT00100InBlock1": {"AcntNo": "2014", "FnoIsuNo": "A506C000"}}
+    try:
+        fac.responses["CFOAT00100"] = ("03416", "정정취소가능수량이 없습니다.", {})
+        rejected = await s.query("CFOAT00100", body, lane=LANE_ORDER)
+        assert rejected.rsp_cd == "03416"
+        first = fac.queries[0]
+        # 다음 주문은 응답이 아직 안 온 상태로 나가 있다
+        del fac.responses["CFOAT00100"]
+        pending = asyncio.ensure_future(s.query("CFOAT00100", body, lane=LANE_ORDER))
+        await asyncio.sleep(0.05)
+        assert len(fac.queries) == 2 and fac.queries[1] is not first  # 다른 객체로 나감
+        second = fac.queries[1]
+        # 거부된 앞 요청의 뒤따라오는 빈 이벤트 — 앞 객체로 온다 → 무시, 뒤 주문은 계속 대기
+        s._call(lambda: first.sink("data", ""))
+        await asyncio.sleep(0.05)
+        assert not pending.done()
+
+        # 뒤 주문의 진짜 응답
+        def _real() -> None:
+            second.out = {"CFOAT00100OutBlock2": {"OrdNo": "12065"}}
+            second.sink("message", False, "00040", "매수 주문이 완료되었습니다.")
+            second.sink("data", "CFOAT00100")
+
+        s._call(_real)
+        r = await asyncio.wait_for(pending, 1.0)
+        assert r.rsp_cd == "00040" and r.blocks["CFOAT00100OutBlock2"]["OrdNo"] == "12065"
+    finally:
+        s.close()
+
+
+async def test_order_ring_wraps_and_replaces_only_timed_out_slot(res_dir: Path) -> None:
+    # 한 바퀴 돌면 처음 객체를 다시 쓴다(새로 만들지 않음). 시간 초과로 끝난 요청의 자리만 새 객체
+    fake_now = [100.0]
+    fac = FakeFactory()
+    s = XingSession(fac, res_dir, clock=lambda: fake_now[0], order_ring=3)
+    await s.start()
+    body = {"CFOAT00100InBlock1": {"AcntNo": "2014", "FnoIsuNo": "A506C000"}}
+    try:
+        fac.responses["CFOAT00100"] = ("00040", "", {"CFOAT00100OutBlock2": {"OrdNo": "1"}})
+        for _ in range(7):
+            assert (await s.query("CFOAT00100", body, lane=LANE_ORDER)).rsp_cd == "00040"
+        assert len(fac.queries) == 3  # 일곱 번 보냈어도 객체는 셋
+        ring = list(s._order_ring)
+        # 여덟 번째(자리 1)는 응답 없음 → 시간 초과 → 그 자리만 비운다
+        del fac.responses["CFOAT00100"]
+        pending = asyncio.ensure_future(
+            s.query("CFOAT00100", body, lane=LANE_ORDER, timeout_s=5.0))
+        await asyncio.sleep(0.05)
+        fake_now[0] = 106.0
+        with pytest.raises(XingTimeout):
+            await asyncio.wait_for(pending, 1.0)
+        assert s._order_ring[1] is None
+        assert s._order_ring[0] is ring[0] and s._order_ring[2] is ring[2]
+        # 다시 그 자리에 올 때 새로 만든다
+        fac.responses["CFOAT00100"] = ("00040", "", {"CFOAT00100OutBlock2": {"OrdNo": "2"}})
+        for _ in range(3):
+            assert (await s.query("CFOAT00100", body, lane=LANE_ORDER)).rsp_cd == "00040"
+        assert len(fac.queries) == 4 and s._order_ring[1] is fac.queries[3]
+    finally:
+        s.close()
