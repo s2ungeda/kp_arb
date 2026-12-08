@@ -955,14 +955,16 @@ def on_pre_cancel_failed(s: AutoMSet, block: Block) -> None:
     leg.cancel_sent = False
 
 
-PRE_REJECT_LIMIT = 3  # 선주문 연속 거부 → 세트 양쪽 실행 끔 + 알람(사용자 확정 2026-09-11)
+PRE_REJECT_LIMIT = 3  # 선주문 연속 거부 → 거부된 쪽만 중지 + 알람(결정 29, 12-07 정정 = 결정 96)
 
 
 def on_pre_reject(s: AutoMSet, block: Block, mono: float, settings: AutoMSettings,
                   reason: str = "") -> list[Action]:
     """선주문 거부 → 딜레이 뒤 다시 냄(exec ㄴ5). 단 **연속 PRE_REJECT_LIMIT회**면 원인이 남아 있는
-    것(증거금 부족·주문가능수량 초과 등)이라 세트 진입·청산 **둘 다 실행을 끄고** 알람(결정 29).
-    체결 전이라 헤지가 깨진 게 아니므로 중지(검정)가 아니라 실행 끔 — 사람이 정리 뒤 다시 켠다.
+    것(증거금 부족·주문가능수량 초과 등)이라 **거부된 쪽(진입 또는 청산)만** 중지 + 알람(결정 29 →
+    결정 96, 사용자 2026-12-07 "진입 거부로 막혀도 청산은 계속, 반대로 청산이 막혀도 진입은 돌게").
+    반대쪽은 실행·걸린 선주문 그대로. 체결 전이라 헤지가 깨진 게 아니다 — 체결차 중지(세트 단위)와
+    다르다. 사람이 정리 뒤 해제.
     """
     leg = s.leg(block)
     leg.replace_pending = False
@@ -972,14 +974,13 @@ def on_pre_reject(s: AutoMSet, block: Block, mono: float, settings: AutoMSetting
     leg.reject_streak += 1
     why = f"선주문 거부{(': ' + reason) if reason else ''}"
     if leg.reject_streak >= PRE_REJECT_LIMIT:
-        # 연속 거부 → **세트 중지(검정)** + 알람(사용자 2026-09-17 — 결정 29의 "실행 끔"을 중지로
-        # 정정). 체결차 중지와 같이 진입·청산 둘 다 멈추고 반대쪽 걸린 선주문 취소, 사람이 해제.
-        s.entry.reject_streak = s.exit.reject_streak = 0
-        leg.last_reject = f"선주문 거부 연속 {PRE_REJECT_LIMIT}회 → 세트 중지: {reason or '-'}"
+        # 연속 거부 → 이 쪽만 중지 + 알람(결정 96). 반대쪽의 연속 횟수·실행·선주문은 안 건드린다
+        leg.reject_streak = 0
         side_name = "청산" if block is Block.EXIT else "진입"
-        return _halt_set(
-            s, block, f"{why} — 연속 {PRE_REJECT_LIMIT}회, 세트 중지(원인 정리 뒤 해제)",
-            other_reason=f"{side_name} 선주문 연속 거부로 세트 중지")
+        leg.last_reject = (f"선주문 거부 연속 {PRE_REJECT_LIMIT}회 → {side_name} 중지: "
+                           f"{reason or '-'}")
+        return _halt_leg(
+            leg, f"{why} — 연속 {PRE_REJECT_LIMIT}회, {side_name} 중지(원인 정리 뒤 해제)")
     leg.last_reject = f"선주문 거부({leg.reject_streak}/{PRE_REJECT_LIMIT}): {reason or '-'}"
     _start_delay(leg, mono, settings)
     return [Action("notify", reason=f"{why} — 딜레이 뒤 재시도({leg.reject_streak}/"
@@ -1168,15 +1169,8 @@ def on_post_recovered(s: AutoMSet, block: Block, qty: float) -> list[Action]:
                                     f"체결로 장부 보정")]
 
 
-def _halt_set(s: AutoMSet, block: Block, reason: str,
-              other_reason: str | None = None) -> list[Action]:
-    """세트 중지(exec §2·결정 로그 7·9: 헤지 깨진 **세트**는 멈춤 — 사용자 확인 2026-09-07).
-
-    체결차를 낸 쪽뿐 아니라 **진입·청산 모두** 실행을 끄고 중지로 둔다(청산 체결차인데 진입이 계속
-    새 선주문을 내면 안 됨). 다른 쪽에 걸린 선주문은 취소. 해제(release_halt)도 세트 단위.
-    other_reason: 반대쪽 줄에 남길 사유(없으면 "…체결차로 세트 중지").
-    """
-    leg = s.leg(block)
+def _halt_leg(leg: Leg, reason: str) -> list[Action]:
+    """한쪽(진입 또는 청산)만 중지 — 실행 끔, 사유 기록, 판 버퍼 정리, 알람. 반대쪽은 그대로."""
     leg.status = LegStatus.HALTED
     leg.running = False  # 중지 = 실행 꺼짐(버튼 원색). 다시 켜려면 사람이 해제
     leg.halt_reason = reason
@@ -1185,7 +1179,18 @@ def _halt_set(s: AutoMSet, block: Block, reason: str,
         _snapshot_round(leg)
     leg.acc.add_round(leg.pending, matched_only=True)
     leg.pending.clear()
-    acts: list[Action] = [Action("halt", reason=reason), Action("notify", reason=reason)]
+    return [Action("halt", reason=reason), Action("notify", reason=reason)]
+
+
+def _halt_set(s: AutoMSet, block: Block, reason: str,
+              other_reason: str | None = None) -> list[Action]:
+    """세트 중지(exec §2·결정 로그 7·9: 헤지 깨진 **세트**는 멈춤 — 사용자 확인 2026-09-07).
+
+    체결차를 낸 쪽뿐 아니라 **진입·청산 모두** 실행을 끄고 중지로 둔다(청산 체결차인데 진입이 계속
+    새 선주문을 내면 안 됨). 다른 쪽에 걸린 선주문은 취소. 해제(release_halt)도 세트 단위.
+    other_reason: 반대쪽 줄에 남길 사유(없으면 "…체결차로 세트 중지").
+    """
+    acts = _halt_leg(s.leg(block), reason)
     other = s.leg(Block.EXIT if block is Block.ENTRY else Block.ENTRY)
     if other.status is not LegStatus.HALTED:
         acts += _cancel_if_resting(other)  # 걸린 선주문 취소(취소 확인은 통보로)

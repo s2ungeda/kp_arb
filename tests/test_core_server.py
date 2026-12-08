@@ -911,15 +911,18 @@ def test_quote_plan_keeps_symbol_while_auto_m_is_active() -> None:
     assert quote_plan_input(state, None).symbols_on == frozenset({Underlying.SAMSUNG})
 
 
-def test_settings_global_quote_lag_limit_zero_or_two_seconds() -> None:
-    # 시세 지연 기준(DESIGN-quote-lag §4, 사용자 2026-12-02): 0(판단 안 함) 또는 2초 이상만 —
+def test_settings_global_quote_lag_limit_zero_or_one_second() -> None:
+    # 시세 지연 기준(DESIGN-quote-lag §4, 사용자 2026-12-02): 0 또는 1초 이상만(12-07 하한 2 → 1) —
     # LS 시세 시각이 초 단위라 그 아래는 구분 못 한다. 틀리면 거부하고 값 유지, 깨진 저장본은 0
     state = CoreState()
-    assert state.settings.quote_lag_limit_s == 2.0      # 기본 2초(사용자 2026-12-02)
+    assert state.settings.quote_lag_limit_s == 1.5      # 기본 1.5초(사용자 2026-12-08, 전엔 2초)
     assert apply_command(state, {"cmd": "settings_global", "quote_lag_limit_s": 2.5})["ok"]
     assert state.settings.quote_lag_limit_s == 2.5
-    bad = apply_command(state, {"cmd": "settings_global", "quote_lag_limit_s": 1.0})
-    assert not bad["ok"] and "2초 이상" in bad["errors"][0]
+    assert apply_command(state, {"cmd": "settings_global", "quote_lag_limit_s": 1.0})["ok"]
+    assert state.settings.quote_lag_limit_s == 1.0      # 1도 저장된다(사용자 2026-12-07)
+    assert apply_command(state, {"cmd": "settings_global", "quote_lag_limit_s": 2.5})["ok"]
+    bad = apply_command(state, {"cmd": "settings_global", "quote_lag_limit_s": 0.9})
+    assert not bad["ok"] and "1초 이상" in bad["errors"][0]
     assert state.settings.quote_lag_limit_s == 2.5
     assert apply_command(state, {"cmd": "settings_global"})["ok"]   # 키 없으면 그대로
     assert state.settings.quote_lag_limit_s == 2.5
@@ -927,4 +930,4 @@ def test_settings_global_quote_lag_limit_zero_or_two_seconds() -> None:
     _global_settings_from_dict(restored.settings, {"quote_lag_limit_s": 3})
     assert restored.settings.quote_lag_limit_s == 3.0
     _global_settings_from_dict(restored.settings, {"quote_lag_limit_s": 0.5})
-    assert restored.settings.quote_lag_limit_s == 2.0   # 틀린 저장값 → 기본값
+    assert restored.settings.quote_lag_limit_s == 1.5   # 틀린 저장값 → 기본값

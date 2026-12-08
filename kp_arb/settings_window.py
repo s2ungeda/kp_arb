@@ -247,7 +247,7 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
     e_lag = tk.Entry(qs_frame, width=5, justify="right", font=T.FONT_NUM)
     e_lag.insert(0, "0")
     e_lag.pack(side="left", padx=(4, 0))
-    tk.Label(qs_frame, text="초  0 = 판단 안 함, 2초 이상", fg=T.C_MUTED).pack(
+    tk.Label(qs_frame, text="초  0 = 판단 안 함, 1초 이상", fg=T.C_MUTED).pack(
         side="left", padx=(2, 0))
     # 알람 3줄 — [체크박스] 이벤트명  [wav 경로]  [찾아보기] [듣기]
     tk.Label(form, text="알람 (wav)").grid(row=11, column=0, sticky="w", pady=(10, 2))
@@ -336,8 +336,8 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
         except ValueError:
             set_status("한도·이자율·배당율·시세 지연 기준은 숫자로 입력하세요", err=True)
             return
-        if lag_limit < 0 or 0 < lag_limit < 2:
-            set_status("시세 지연 기준은 0(판단 안 함) 또는 2초 이상으로 입력하세요", err=True)
+        if lag_limit < 0 or 0 < lag_limit < 1:
+            set_status("시세 지연 기준은 0(판단 안 함) 또는 1초 이상으로 입력하세요", err=True)
             return
         if any(q < 0 or q >= 1 for months in dividend.values() for q in months.values()):
             set_status("배당율은 0 이상 100 미만(%)으로 입력하세요", err=True)
@@ -436,7 +436,7 @@ def main() -> None:  # noqa: PLR0915 - 화면 조립은 한 함수가 읽기 쉽
                 entry.insert(0, str(settings.get(key) or default))
             var_probe.set(bool(settings.get("quote_probe", False)))
             e_lag.delete(0, "end")
-            e_lag.insert(0, f"{float(settings.get('quote_lag_limit_s', 2) or 0):g}")
+            e_lag.insert(0, f"{float(settings.get('quote_lag_limit_s', 1.5) or 0):g}")
             for key, r in rows.items():
                 snd = settings.get(key) or {}
                 r["var"].set(bool(snd.get("enabled", False)))

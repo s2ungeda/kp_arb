@@ -211,10 +211,11 @@ def test_signal_gate_has_no_spread_filter_for_entry_or_exit() -> None:
     assert evaluate(s3, Block.EXIT, _sig(), SETTINGS, U) == []  # 기준값 없으면 역산 불가 → 안 냄
 
 
-def test_three_consecutive_pre_rejects_halt_set_with_alarm() -> None:
-    # 결정 29(사용자 확정 2026-09-11) + 정정 2026-09-17: 선주문이 연속 3회 거부되면 원인이 남아
-    # 있는 것(증거금 부족 등) → 세트 진입·청산 둘 다 **중지(검정)** + 알람(체결차 중지와 같은
-    # 경로, 사람이 해제). 접수 뒤 체결이나 취소가 한 번이라도 있으면 연속은 끊긴다.
+def test_three_consecutive_pre_rejects_halt_only_that_side_with_alarm() -> None:
+    # 결정 29(2026-09-11, 09-17 정정) → 결정 96(사용자 2026-12-07 "진입 거부로 막혀도 청산은 계속,
+    # 반대로 청산이 막혀도 진입은 돌게"): 선주문이 연속 3회 거부되면 **거부된 쪽만** 중지 + 알람.
+    # 반대쪽은 실행·걸린 선주문 그대로. 접수 뒤 체결이나 취소가 한 번이라도 있으면 연속은 끊긴다.
+    # (전엔 세트 양쪽 중지 + 반대쪽 선주문 취소 — 사용자 지시로 전제가 바뀌어 고쳐 씀)
     from kp_arb.auto_m import PRE_REJECT_LIMIT
 
     s = _set()
@@ -228,22 +229,40 @@ def test_three_consecutive_pre_rejects_halt_set_with_alarm() -> None:
         assert [a.kind for a in acts] == ["notify"] and s.entry.running
         assert f"({i}/{PRE_REJECT_LIMIT})" in acts[0].reason and "증거금 부족" in acts[0].reason
         assert s.entry.status is LegStatus.SETTLE_DELAY
-    # 그 사이 청산 선주문이 걸려 있음 → 세트가 꺼질 때 같이 취소
+    # 그 사이 청산 선주문이 걸려 있고 청산도 거부를 한 번 맞은 적이 있음 — 진입이 중지돼도 그대로
+    s.exit.reject_streak = 1
     evaluate(s, Block.EXIT, _sig(mono=105.0), SETTINGS, U)
     on_pre_ack(s, Block.EXIT, "X1")
+    exit_status = s.exit.status
     evaluate(s, Block.ENTRY, _sig(mono=106.0), SETTINGS, U)
     acts = on_pre_reject(s, Block.ENTRY, mono=106.5, settings=SETTINGS, reason="증거금 부족")
     kinds = [a.kind for a in acts]
-    assert "halt" in kinds and "cancel_pre" in kinds           # 중지(알람은 halt 행동) + 청산 취소
-    assert not s.entry.running and not s.exit.running          # 세트 양쪽 실행 끔
-    assert s.entry.status is LegStatus.HALTED and s.exit.status is LegStatus.HALTED  # 검정
-    assert "연속 거부" in s.exit.halt_reason and "연속 3회" in s.entry.halt_reason
-    assert s.entry.reject_streak == 0 and s.exit.reject_streak == 0
+    assert "halt" in kinds and "cancel_pre" not in kinds       # 알람은 halt 행동, 청산 취소 없음
+    assert not s.entry.running and s.entry.status is LegStatus.HALTED
+    assert "연속 3회" in s.entry.halt_reason and "진입 중지" in s.entry.halt_reason
+    assert s.exit.running and s.exit.status is exit_status     # 청산은 계속
+    assert s.exit.pre_order_id == "X1" and s.exit.halt_reason == ""
+    assert s.entry.reject_streak == 0 and s.exit.reject_streak == 1
     assert "연속 3회" in next(a.reason for a in acts if a.kind == "halt")
     # 중지 뒤 또 거부가 와도 중지 유지·딜레이 없음
     assert on_pre_reject(s, Block.ENTRY, mono=107.0, settings=SETTINGS, reason="x") == []
-    release_halt(s, Block.ENTRY)
-    assert s.entry.status is LegStatus.IDLE and s.exit.status is LegStatus.IDLE
+    release_halt(s, Block.ENTRY)                               # 해제는 중지된 쪽만 대기로
+    assert s.entry.status is LegStatus.IDLE and s.exit.status is exit_status and s.exit.running
+    # 반대 방향: 청산이 연속 3회 거부 → 청산만 중지, 진입은 계속
+    s3 = _set()
+    set_running(s3, Block.ENTRY, True)
+    set_running(s3, Block.EXIT, True)
+    s3.rt = 10
+    evaluate(s3, Block.ENTRY, _sig(mono=300.0), SETTINGS, U)
+    on_pre_ack(s3, Block.ENTRY, "E1")
+    entry_status = s3.entry.status
+    for i in range(PRE_REJECT_LIMIT):
+        acts = on_pre_reject(s3, Block.EXIT, mono=301.0 + i, settings=SETTINGS, reason="잔고 없음")
+    assert [a.kind for a in acts] == ["halt", "notify"]
+    assert s3.exit.status is LegStatus.HALTED and not s3.exit.running
+    assert "청산 중지" in s3.exit.halt_reason
+    assert s3.entry.running and s3.entry.status is entry_status
+    assert s3.entry.pre_order_id == "E1"
     # 거부 2회 뒤 체결이 있으면 연속이 끊겨 다시 1부터
     s2 = _set()
     set_running(s2, Block.ENTRY, True)
@@ -291,7 +310,8 @@ def test_pre_reject_is_shown_with_reason_until_next_ack() -> None:
     assert s.entry.last_reject == ""  # 접수됐으면 거부 표시 끝
     s.entry.reject_streak = 2
     on_pre_reject(s, Block.ENTRY, mono=201.0, settings=SETTINGS, reason="LS 02752 증거금부족")
-    assert s.entry.last_reject.startswith("선주문 거부 연속 3회 → 세트 중지: LS 02752")
+    # 글은 결정 96(2026-12-07)으로 "세트 중지" → "진입 중지"(거부된 쪽만 중지)
+    assert s.entry.last_reject.startswith("선주문 거부 연속 3회 → 진입 중지: LS 02752")
     assert not s.entry.running and not s.exit.running and s.entry.status is LegStatus.HALTED
     # 해제하면 거부 표시도 사라진다(사용자 2026-09-18: 재개 뒤에도 상태줄에 남아 있었음)
     release_halt(s, Block.ENTRY)

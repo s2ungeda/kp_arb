@@ -24,7 +24,7 @@ MIN_SAMPLES = 20        # 바닥을 만든 시세가 이보다 적으면 판단 
 START_LOG_GAP_S = 10.0  # 같은 종목·시세의 "지연 시작" 로그 간격(§4)
 DEFAULT_LIMIT_S = 2.0   # 기준 N의 기본값(사용자 2026-12-02)
 RUN_GAP_S = 60          # 시세가 이만큼 끊기면 이어진 지연으로 보지 않는다(§5)
-MIN_LIMIT_S = 2.0       # 기준 N의 하한 — hotime이 초 단위라 그 아래는 구분 못 함(§4)
+MIN_LIMIT_S = 1.0  # 기준 N의 하한(12-07 2초 → 1초) — hotime이 초 단위라 그 아래는 못 가림(§4)
 
 CSV_HEADER = ("시각", "종목", "시세", "건수", "초당최소", "초당최대", "초당평균", "지연최소",
               "지연최대", "지연최소(30)", "현재지연최대", "지연중건수", "지연초수", "최장지속(초)")
@@ -70,15 +70,15 @@ def kind_of(instrument: Instrument, market: str) -> str | None:
 
 
 def check_limit(value: object) -> float:
-    """공통설정의 기준 N(초) 검사 — 0(판단 안 함) 또는 2초 이상. 아니면 ValueError(§4)."""
+    """공통설정의 기준 N(초) 검사 — 0(판단 안 함) 또는 1초 이상. 아니면 ValueError(§4)."""
     if isinstance(value, bool) or not isinstance(value, int | float | str):
         raise ValueError("시세 지연 기준은 숫자(초)")
     v = float(value)
     if v != v or v < 0:
         raise ValueError("시세 지연 기준은 0 이상")
     if 0 < v < MIN_LIMIT_S:
-        raise ValueError("시세 지연 기준은 0(판단 안 함) 또는 2초 이상 — LS 시세 시각이 초 단위라 "
-                         "2초 미만은 구분 못 함")
+        raise ValueError("시세 지연 기준은 0(판단 안 함) 또는 1초 이상 — LS 시세 시각이 초 단위라 "
+                         "1초 미만은 구분 못 함")
     return v
 
 

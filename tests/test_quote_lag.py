@@ -50,9 +50,11 @@ def test_kind_of_picks_only_stock_unified_and_stock_futures() -> None:
     assert kind_of(Instrument.KR_FX_FUTURE, "krx") is None  # 원달러선물 제외
 
 
-def test_check_limit_allows_zero_or_two_seconds_and_more() -> None:
+def test_check_limit_allows_zero_or_one_second_and_more() -> None:
+    # 하한 1초(사용자 2026-12-07 — 처음엔 2초): 1도 되고 소수도 된다, 1 미만만 거부
     assert check_limit(0) == 0.0 and check_limit("2") == 2.0 and check_limit(3.5) == 3.5
-    for bad in (1.9, 0.5, -1, "abc", None, True, float("nan")):
+    assert check_limit(1) == 1.0 and check_limit("1.5") == 1.5
+    for bad in (0.99, 0.5, -1, "abc", None, True, float("nan")):
         with pytest.raises(ValueError):
             check_limit(bad)
 

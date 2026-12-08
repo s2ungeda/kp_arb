@@ -62,6 +62,10 @@ FIELD_ALIASES: dict[str, tuple[str, ...]] = {"InptPwd": ("Pwd",), "Pwd": ("InptP
 # 한다.
 TR_ALIASES: dict[str, str] = {
     "CSPAT00601": "CSPAT00600", "CSPAT00701": "CSPAT00700", "CSPAT00801": "CSPAT00800"}
+# 초당 건수를 넘어도 막지 않고 경고만 남기는 TR — 주식 정정·취소(xing 이름). xing 보고값은 3건이지만
+# 모의 서버는 초당 25건도 받았다(사용자 2026-12-08, DESIGN-ls-xing §2.1). 실서버 거부 여부는 [OPEN]
+PER_SEC_WARN_ONLY = frozenset({"CSPAT00700", "CSPAT00800"})
+PER_SEC_LOG_OVER = 20  # 위 TR은 최근 1초 전송이 이 건수를 넘을 때부터 건수를 로그(막지 않음)
 
 
 def rename_tr_prefix(blocks: Mapping[str, Any], src: str, dst: str) -> dict[str, Any]:
@@ -148,6 +152,7 @@ class XingQueryClient:
         self._res_dir = res_dir
         self._now = now
         self._sent: dict[str, deque[float]] = {}  # TR별 최근 전송 시각(초당 한도 판정)
+        self._burst_peak: dict[str, int] = {}     # TR별 초당 20건 넘긴 동안의 최대 건수(로그용)
 
     async def _check_limit(self, tr_cd: str) -> None:
         """xing이 알려 주는 한도로 판정 — 초당 건수(우리가 센 창) + 누적 한도(xing 카운터)."""
@@ -159,9 +164,23 @@ class XingQueryClient:
             window = self._sent.setdefault(tr_cd, deque())
             while window and now - window[0] >= 1.0:
                 window.popleft()
-            if len(window) >= per_sec:
+            if len(window) >= per_sec and tr_cd not in PER_SEC_WARN_ONLY:
                 raise RateLimitError(f"{tr_cd} 초당 한도 {per_sec} 초과")
             window.append(now)
+            if tr_cd in PER_SEC_WARN_ONLY:
+                self._log_burst(tr_cd, len(window), per_sec)
+
+    def _log_burst(self, tr_cd: str, count: int, per_sec: int) -> None:
+        """막지 않는 TR이 초당 20건을 넘기면 건수를 남긴다 — 넘는 순간 한 줄, 내려오면 최대값."""
+        peak = self._burst_peak.get(tr_cd, 0)
+        if count > PER_SEC_LOG_OVER:
+            if not peak:
+                _log.warning("xing %s 초당 %d건 전송 — 보고값 %d, 그대로 전송",
+                             tr_cd, count, per_sec)
+            self._burst_peak[tr_cd] = max(peak, count)
+        elif peak:
+            del self._burst_peak[tr_cd]
+            _log.warning("xing %s 초당 최대 %d건까지 전송", tr_cd, peak)
 
     async def request(
         self, tr_cd: str, body: dict[str, Any] | None = None, *,

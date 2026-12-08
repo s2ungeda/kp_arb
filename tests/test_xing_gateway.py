@@ -70,7 +70,8 @@ def test_to_blocks_wraps_flat_bodies(tmp_path: Path) -> None:
         "AcntNo": "1", "Pwd": "pw", "FnoIsuNo": "A", "OrgOrdNo": 5, "CancQty": 1}}
 
 
-async def test_query_client_lanes_timeouts_and_limits() -> None:
+async def test_query_client_lanes_timeouts_and_limits(
+        caplog: pytest.LogCaptureFixture) -> None:
     fake = FakeXingSession()
     client = XingQueryClient(fake)  # type: ignore[arg-type]
     fake.responses["t1102"] = QueryResult("t1102", "00000", "",
@@ -101,6 +102,31 @@ async def test_query_client_lanes_timeouts_and_limits() -> None:
     with pytest.raises(RateLimitError, match="초당 한도"):
         await client.request("t2111", {"t2111InBlock": {"focode": "A"}})
     assert sum(1 for c in fake.calls if c[0] == "t8402") == 0  # 한도에 걸린 건 전송 안 됨
+    # 주식 정정·취소는 xing 보고값(초당 3건)을 넘어도 막지 않고 보낸다. 로그는 초당 20건을 넘을
+    # 때부터 — 넘는 순간 한 줄(21건), 20건 이하로 내려온 첫 전송 때 최대 건수 한 줄
+    # (사용자 2026-12-08, DESIGN-ls-xing §2.1). 누적 한도는 그대로 막는다
+    clock = [100.0]
+    timed = XingQueryClient(fake, now=lambda: clock[0])  # type: ignore[arg-type]
+    fake.limit_state["CSPAT00800"] = (3, 1, 0, 0)
+    cancel = {"CSPAT00801InBlock1": {"OrgOrdNo": 1, "IsuNo": "A000660", "OrdQty": 1}}
+
+    def lines() -> list[str]:
+        return [r.getMessage() for r in caplog.records if "CSPAT00800 초당" in r.getMessage()]
+
+    with caplog.at_level("WARNING", logger="kp_arb.xing"):
+        for _ in range(20):
+            await timed.request("CSPAT00801", cancel)
+        assert lines() == []                                   # 20건까지는 로그 없음
+        for _ in range(5):
+            await timed.request("CSPAT00801", cancel)
+        assert lines() == ["xing CSPAT00800 초당 21건 전송 — 보고값 3, 그대로 전송"]
+        clock[0] += 2.0                                        # 1초 지나 건수가 내려옴
+        await timed.request("CSPAT00801", cancel)
+        assert lines()[1:] == ["xing CSPAT00800 초당 최대 25건까지 전송"]
+    assert sum(1 for c in fake.calls if c[0] == "CSPAT00800") == 26
+    fake.limit_state["CSPAT00800"] = (3, 1, 200, 200)
+    with pytest.raises(RateLimitError, match="요청 한도"):
+        await timed.request("CSPAT00801", cancel)
 
 
 async def test_stock_order_tr_is_renamed_to_xing_res_name() -> None:
